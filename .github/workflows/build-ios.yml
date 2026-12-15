@@ -24,8 +24,16 @@ jobs:
           printf '9fb740d7b0ea76f7999ad4c4b675aaaa04d1b09d02f5359ba58bda21f1fd7f25  upstream.tar.gz\n' | shasum -c -
           mkdir upstream
           tar -xzf upstream.tar.gz -C upstream --strip-components=1
+          # Otherwise git apply inherits the wrapper repository and silently skips
+          # patch paths that do not start with the upstream/ checkout prefix.
+          git -C upstream init -q
           git -C upstream apply --check "$GITHUB_WORKSPACE/ipa-finder.patch"
           git -C upstream apply "$GITHUB_WORKSPACE/ipa-finder.patch"
+          git -C upstream apply --reverse --check "$GITHUB_WORKSPACE/ipa-finder.patch"
+          grep -Eq '^[[:space:]]*PRODUCT_BUNDLE_IDENTIFIER:[[:space:]]+com[.]personal[.]ipafinder[[:space:]]*$' upstream/ios/project.yml
+          test -s upstream/crates/ipatool-core/src/api/purchases.rs
+          test -s upstream/ios/Sources/Views/SigningAssetsSection.swift
+          test -s upstream/ios/Sources/Views/SignedIPAHandoffView.swift
       - name: Prepare tools
         run: |
           rustup target add aarch64-apple-ios
@@ -42,7 +50,11 @@ jobs:
           unzip -tq IPA-Finder.ipa
           shasum -a 256 IPA-Finder.ipa > IPA-Finder.ipa.sha256
           unzip -p IPA-Finder.ipa Payload/IpatoolIOS.app/Info.plist > built-info.plist
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' built-info.plist)" = com.personal.ipafinder
+          actual_bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' built-info.plist)"
+          if [[ "$actual_bundle_id" != "com.personal.ipafinder" ]]; then
+            echo "::error::Bundle ID mismatch: expected com.personal.ipafinder; got $actual_bundle_id"
+            exit 1
+          fi
           rm built-info.plist
       - uses: actions/upload-artifact@v4
         with:
