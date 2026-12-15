@@ -1,0 +1,450 @@
+--- a/crates/ipatool-core/src/credential.rs
++++ b/crates/ipatool-core/src/credential.rs
+@@ -20,7 +20,7 @@
+ use crate::fs_util::data_dir;
+ use crate::model::account::Account;
+ 
+-const SERVICE_NAME: &str = "ipatool-rs";
++const SERVICE_NAME: &str = "com.personal.ipafinder.session.v1";
+ const ACCOUNT_KEY: &str = "account";
+ const CREDENTIALS_FILE_NAME: &str = "credentials.json";
+ const STORE_MODE_ENV: &str = "IPATOOL_CREDENTIAL_STORE";
+@@ -39,6 +39,8 @@
+     Auto,
+     /// Only the credentials file.
+     File,
++    /// Keychain only; never use the plaintext file as fallback.
++    NativeOnly,
+ }
+ 
+ impl StoreMode {
+@@ -121,11 +123,13 @@
+     file: &Path,
+     account: &Account,
+ ) -> Result<StoreLocation, IpaError> {
+-    let json = serde_json::to_string(account)
++    let mut redacted = account.clone();
++    if mode == StoreMode::NativeOnly { redacted.password = None; }
++    let json = serde_json::to_string(&redacted)
+         .map_err(|e| IpaError::Other(format!("failed to serialize account: {e}")))?;
+ 
+     let mut native_err = None;
+-    if mode == StoreMode::Auto {
++    if matches!(mode, StoreMode::Auto | StoreMode::NativeOnly) {
+         match native.store(&json) {
+             Ok(()) => {
+                 // A file left by an earlier fallback would otherwise come back
+@@ -135,6 +139,9 @@
+                 }
+                 return Ok(StoreLocation::Native);
+             }
++            Err(err) if mode == StoreMode::NativeOnly => {
++                return Err(IpaError::Credential(format!("Keychain unavailable: {err}")));
++            }
+             Err(err) => {
+                 tracing::warn!(
+                     "native credential store failed ({err}); using {}",
+@@ -159,13 +166,18 @@
+     mode: StoreMode,
+     file: &Path,
+ ) -> Result<Option<Account>, IpaError> {
+-    if mode == StoreMode::Auto {
++    if matches!(mode, StoreMode::Auto | StoreMode::NativeOnly) {
+         match native.load() {
+-            Ok(Some(raw)) => return from_json(&raw).map(Some),
++            Ok(Some(raw)) => {
++                let mut account = from_json(&raw)?;
++                if mode == StoreMode::NativeOnly { account.password = None; }
++                return Ok(Some(account));
++            }
+             Ok(None) => {}
+             Err(err) => tracing::debug!("native credential store failed ({err})"),
+         }
+     }
++    if mode == StoreMode::NativeOnly { return Ok(None); }
+     read_file(file)?.map(|raw| from_json(&raw)).transpose()
+ }
+ 
+@@ -174,6 +186,10 @@
+     mode: StoreMode,
+     file: &Path,
+ ) -> Result<(), IpaError> {
++    if mode == StoreMode::NativeOnly {
++        native.delete().map_err(|e| IpaError::Credential(format!("Unable to clear Keychain session: {e}")))?;
++        return remove_file(file);
++    }
+     if mode == StoreMode::Auto
+         && let Err(err) = native.delete()
+     {
+--- a/crates/ipatool-ffi/src/lib.rs
++++ b/crates/ipatool-ffi/src/lib.rs
+@@ -160,6 +160,8 @@
+         // An overridden data dir (tests, previews) keeps its account there, out of the Keychain.
+         let credential_mode = if data_dir_override.is_some() {
+             StoreMode::File
++        } else if cfg!(target_os = "ios") {
++            StoreMode::NativeOnly
+         } else {
+             StoreMode::from_env()?
+         };
+@@ -289,9 +291,16 @@
+ 
+             match auth_res {
+                 Ok(mut account) => {
+-                    account.password = Some(password);
+-                    credential::store_account_in(&self.data_dir, self.credential_mode, &account)?;
+-                    let _ = client.save_cookies(&self.cookie_path);
++                    if cfg!(target_os = "ios") {
++                        // Never persist the password. If this container has no working
++                        // Keychain, keep the already authenticated session in memory only.
++                        account.password = None;
++                        let _ = credential::store_account_in(&self.data_dir, self.credential_mode, &account);
++                    } else {
++                        account.password = Some(password);
++                        credential::store_account_in(&self.data_dir, self.credential_mode, &account)?;
++                        self.persist_cookies(&client);
++                    }
+                     let info = FfiAccountInfo::from(&account);
+                     *self.account.write().unwrap() = Some(account);
+                     Ok(info)
+@@ -319,17 +328,13 @@
+     /// Signs out of the current Apple ID, clearing Keychain credentials, session cookies,
+     /// and any half-finished 2FA sign-in.
+     pub fn logout(&self) -> Result<(), FfiError> {
+-        credential::delete_account_in(&self.data_dir, self.credential_mode)?;
++        let stored = credential::delete_account_in(&self.data_dir, self.credential_mode);
+         *self.pending_sap.lock().unwrap() = None;
+-        match std::fs::remove_file(&self.cookie_path) {
+-            Ok(()) => {}
+-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+-            Err(e) => {
+-                return Err(FfiError::Io {
+-                    message: e.to_string(),
+-                });
+-            }
+-        }
++        let cookies = match std::fs::remove_file(&self.cookie_path) {
++            Ok(()) => Ok(()),
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
++            Err(e) => Err(FfiError::Io { message: e.to_string() }),
++        };
+         *self.account.write().unwrap() = None;
+         let fresh_client = build_apple_client(
+             &self.machine,
+@@ -338,7 +343,8 @@
+             &self.data_dir,
+         )?;
+         *self.client.write().unwrap() = Arc::new(fresh_client);
+-        Ok(())
++        stored?;
++        cookies
+     }
+ 
+     /// Searches the App Store catalog for `platform` (`iphone`, `ipad`, `appletv`, `macos`, `visionos`)
+@@ -384,7 +390,17 @@
+             let core_platform = Platform::from(platform);
+             let cc = normalize_country(&country, self.account_country().as_deref());
+             let client = self.client_arc();
+-            let app = api::lookup::lookup(&client, trimmed, &cc, core_platform).await?;
++            let app = if let Ok(id) = trimmed.parse::<i64>()
++                && id > 0
++                && trimmed.bytes().all(|c| c.is_ascii_digit())
++            {
++                api::lookup::lookup_by_ids(&client, &[id], &cc, core_platform)
++                    .await?
++                    .into_iter()
++                    .find(|app| app.id == id)
++            } else {
++                api::lookup::lookup(&client, trimmed, &cc, core_platform).await?
++            };
+             Ok(app.map(|a| FfiApp::from_core(a, core_platform)))
+         })
+         .await
+@@ -402,7 +418,7 @@
+             let mut account = self.require_account()?;
+             self.purchase_with_reauth(&client, app_id, core_platform, &mut account)
+                 .await?;
+-            let _ = client.save_cookies(&self.cookie_path);
++            self.persist_cookies(&client);
+             Ok(())
+         })
+         .await
+@@ -452,7 +468,7 @@
+                 message: "Failed to list versions after retries".into(),
+             })?;
+ 
+-            let _ = client.save_cookies(&self.cookie_path);
++            self.persist_cookies(&client);
+             let latest_id = output.latest_external_version_id.clone();
+             let mut versions: Vec<FfiVersionEntry> = output
+                 .versions
+@@ -625,7 +641,7 @@
+                     }));
+                 }
+             };
+-            let _ = client.save_cookies(&self.cookie_path);
++            self.persist_cookies(&client);
+ 
+             let core_pkg_format = item.resolved_package_format(core_platform)?;
+             let ext = core_pkg_format.extension();
+@@ -1015,6 +1031,14 @@
+             .collect()
+     }
+ 
++    fn persist_cookies(&self, client: &AppleClient) {
++        // iOS retains authentication cookies only for the lifetime of the app.
++        #[cfg(not(target_os = "ios"))]
++        let _ = client.save_cookies(&self.cookie_path);
++        #[cfg(target_os = "ios")]
++        let _ = client;
++    }
++
+     fn client_arc(&self) -> Arc<AppleClient> {
+         Arc::clone(&self.client.read().unwrap())
+     }
+@@ -1023,6 +1047,7 @@
+         if let Some(acc) = self.account.read().unwrap().clone() {
+             return Ok(acc);
+         }
++        if cfg!(target_os = "ios") { return Err(FfiError::NotAuthenticated); }
+         if let Some(acc) = credential::load_account_in(&self.data_dir, self.credential_mode)? {
+             *self.account.write().unwrap() = Some(acc.clone());
+             return Ok(acc);
+@@ -1064,7 +1089,7 @@
+             return Err(FfiError::NotAuthenticated);
+         }
+         credential::store_account_in(&self.data_dir, self.credential_mode, &renewed)?;
+-        let _ = client.save_cookies(&self.cookie_path);
++        self.persist_cookies(&client);
+         *self.account.write().unwrap() = Some(renewed.clone());
+         Ok(renewed)
+     }
+@@ -1108,7 +1133,7 @@
+                     platform,
+                 )
+                 .await?;
+-                let _ = c.save_cookies(&self.cookie_path);
++                self.persist_cookies(&c);
+                 Ok(item.url)
+             },
+             |c, acc| async move { self.refresh_session(&c, &acc).await },
+@@ -1160,7 +1185,8 @@
+     cache_dir: &Path,
+     data_dir: &Path,
+ ) -> Result<AppleClient, FfiError> {
+-    let client = AppleClient::new(machine.clone(), Some(cookie_path), cache_dir)
++    let cookie_source = if cfg!(target_os = "ios") { None } else { Some(cookie_path) };
++    let client = AppleClient::new(machine.clone(), cookie_source, cache_dir)
+         .map(|c| c.with_adi_state_dir(data_dir.join("adi")))?;
+     Ok(client)
+ }
+--- a/ios/Sources/Views/SearchTabView.swift
++++ b/ios/Sources/Views/SearchTabView.swift
+@@ -186,7 +186,10 @@
+             var failure: Error?
+             do {
+                 let looksLikeBundleId = trimmed.contains(".") && !trimmed.contains(" ")
+-                if looksLikeBundleId,
++                let exactNumericId = !trimmed.isEmpty &&
++                    trimmed.utf8.allSatisfy { (48...57).contains($0) } &&
++                    (Int64(trimmed) ?? 0) > 0
++                if looksLikeBundleId || exactNumericId,
+                    let exact = try await core.lookupApp(
+                        bundleId: trimmed,
+                        country: country,
+@@ -196,12 +199,17 @@
+                     items.append(exact)
+                 }
+ 
+-                let searched = try await core.searchApps(
+-                    term: trimmed,
+-                    country: country,
+-                    platform: platform,
+-                    limit: 35
+-                )
++                let searched: [FfiApp]
++                if exactNumericId {
++                    searched = []
++                } else {
++                    searched = try await core.searchApps(
++                        term: trimmed,
++                        country: country,
++                        platform: platform,
++                        limit: 35
++                    )
++                }
+                 for app in searched where !items.contains(where: { $0.id == app.id }) {
+                     items.append(app)
+                 }
+--- a/ios/project.yml
++++ b/ios/project.yml
+@@ -30,7 +30,7 @@
+         CFBundleLocalizations:
+           - en
+           - zh-Hans
+-        CFBundleDisplayName: ipatool
++        CFBundleDisplayName: IPA Finder
+         # The workspace version from Cargo.toml, passed in by scripts/build-ios-ipa.sh.
+         CFBundleShortVersionString: $(MARKETING_VERSION)
+         CFBundleVersion: "1"
+@@ -53,7 +53,7 @@
+       base:
+         MARKETING_VERSION: "0.4.0"
+         DEVELOPMENT_LANGUAGE: en
+-        PRODUCT_BUNDLE_IDENTIFIER: rs.ipatool.ios
++        PRODUCT_BUNDLE_IDENTIFIER: com.personal.ipafinder
+         PRODUCT_NAME: IpatoolIOS
+         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+--- a/ios/Resources/en.lproj/Localizable.strings
++++ b/ios/Resources/en.lproj/Localizable.strings
+@@ -80,7 +80,7 @@
+ 
+ /* Search Tab & Storefront Picker */
+ "search.nav_title" = "App Store Search";
+-"search.prompt" = "App name or Bundle ID (com.example.app)";
++"search.prompt" = "App name, numeric ID or Bundle ID";
+ "search.loading_platform" = "Searching %@ (%@) App Store…";
+ "search.platform_selector_accessibility" = "Target Platform";
+ "search.failed_title" = "Search Failed";
+--- a/ios/Sources/Views/AccountTabView.swift
++++ b/ios/Sources/Views/AccountTabView.swift
+@@ -29,7 +29,11 @@
+             }
+             .listStyle(.insetGrouped)
+             .navigationTitle(L10n.tr("account.nav_title"))
+-            .sheet(isPresented: $showTwoFactorSheet) {
++            .sheet(isPresented: $showTwoFactorSheet, onDismiss: {
++                password = ""
++                twoFactorCode = ""
++                twoFactorError = nil
++            }) {
+                 TwoFactorSheetView(
+                     email: email,
+                     code: $twoFactorCode,
+--- a/ios/Sources/Models/AppStoreModel.swift
++++ b/ios/Sources/Models/AppStoreModel.swift
+@@ -97,7 +97,6 @@
+             }
+             self.completedDownloads = (try? initialized.listDownloads()) ?? []
+             self.cacheBytes = initialized.cacheSizeBytes()
+-            self.otaCaFingerprint = (try? initialized.otaCaFingerprint()) ?? ""
+             Self.excludeDownloadsFromBackup()
+         } catch {
+             self.core = nil
+@@ -125,9 +124,6 @@
+         completedDownloads = (try? core.listDownloads()) ?? completedDownloads
+         cacheBytes = core.cacheSizeBytes()
+         account = core.currentAccount()
+-        if otaCaFingerprint.isEmpty {
+-            otaCaFingerprint = (try? core.otaCaFingerprint()) ?? ""
+-        }
+     }
+ 
+     func signIn(email: String, password: String, authCode: String?) async throws {
+@@ -144,13 +140,14 @@
+ 
+     func signOut() {
+         guard let core else { return }
++        defer {
++            account = nil
++            for task in activeDownloads where !task.isResumable {
++                pauseActiveDownload(id: task.id)
++            }
++        }
+         do {
+             try core.logout()
+-            account = nil
+-            // Running downloads use the ended session: stop them, keeping their data for Resume.
+-            for task in activeDownloads where !task.isResumable {
+-                pauseActiveDownload(id: task.id)
+-            }
+         } catch {
+             alertMessage = Formatters.friendlyError(error)
+         }
+--- a/ios/Sources/Views/DownloadsTabView.swift
++++ b/ios/Sources/Views/DownloadsTabView.swift
+@@ -394,53 +394,14 @@
+                     .foregroundColor(.secondary)
+             }
+ 
+-            HStack(spacing: 8) {
+-                if canInstallLocally {
+-                    Button {
+-                        onInstallOta()
+-                    } label: {
+-                        Label(L10n.tr("downloads.row.install_ota"), systemImage: "iphone.and.arrow.forward")
+-                            .font(.caption.weight(.semibold))
+-                            .frame(maxWidth: .infinity)
+-                    }
+-                    .buttonStyle(.borderedProminent)
+-
+-                    if isTrollStoreAvailable {
+-                        Button {
+-                            onInstallTrollStore()
+-                        } label: {
+-                            Label("TrollStore", systemImage: "bolt.shield.fill")
+-                                .font(.caption.weight(.semibold))
+-                        }
+-                        .buttonStyle(.bordered)
+-                        .tint(.purple)
+-                    }
+-
+-                    Button {
+-                        onShare()
+-                    } label: {
+-                        Label(L10n.tr("downloads.row.export"), systemImage: "square.and.arrow.up")
+-                            .font(.caption)
+-                    }
+-                    .buttonStyle(.bordered)
+-                } else {
+-                    Button {} label: {
+-                        Label(L10n.tr("downloads.row.install_disabled"), systemImage: "iphone.slash")
+-                            .font(.caption)
+-                    }
+-                    .buttonStyle(.bordered)
+-                    .disabled(true)
+-
+-                    Button {
+-                        onShare()
+-                    } label: {
+-                        Label(L10n.tr("downloads.row.export_share"), systemImage: "square.and.arrow.up")
+-                            .font(.caption.weight(.semibold))
+-                            .frame(maxWidth: .infinity)
+-                    }
+-                    .buttonStyle(.borderedProminent)
+-                }
+-            }
++            Button {
++                onShare()
++            } label: {
++                Label(L10n.tr("downloads.row.export_share"), systemImage: "square.and.arrow.up")
++                    .font(.caption.weight(.semibold))
++                    .frame(maxWidth: .infinity)
++            }
++            .buttonStyle(.borderedProminent)
+         }
+         .padding(.vertical, 4)
+     }
+--- a/ios/Resources/en.lproj/Localizable.strings
++++ b/ios/Resources/en.lproj/Localizable.strings
+@@ -55,7 +55,7 @@
+ "account.signin.loading" = "Establishing SAP/ADI signature via Unicorn-TCI…";
+ "account.signin.loading_first_time" = "First sign-in: downloading ~35 MB of Apple signing assets…";
+ "account.signin.first_time_notice" = "First sign-in downloads ~35 MB of Apple signing assets and caches them locally. This may take a moment on slow networks — please wait.";
+-"account.signin.footer" = "Credentials are stored in the iOS Keychain via Security.framework (AfterFirstUnlockThisDeviceOnly). If this build cannot use the Keychain, they are kept in a private file inside this app's sandbox instead, protected by iOS Data Protection. They are only used to connect directly to Apple's official authentication and App Store endpoints. First sign-in automatically downloads and caches ~35 MB of Apple signing assets.";
++"account.signin.footer" = "The password and verification code are not saved. The Apple session is kept in Keychain, or only in memory if Keychain is unavailable. Sign in again when it expires. First sign-in downloads about 35 MB of Apple signing assets.";
+ 
+ "account.environment.section" = "Storage & Local Environment";
+ "account.environment.device_guid" = "Persistent Device GUID";
+--- a/ios/Resources/zh-Hans.lproj/Localizable.strings
++++ b/ios/Resources/zh-Hans.lproj/Localizable.strings
+@@ -55,7 +55,7 @@
+ "account.signin.loading" = "正在通过 Unicorn-TCI 建立 SAP/ADI 签名…";
+ "account.signin.loading_first_time" = "首次登录会下载约 35 MB 苹果签名资产，请稍候…";
+ "account.signin.first_time_notice" = "首次登录会下载约 35 MB 苹果签名资产并缓存在本机，慢网速下请耐心等待，切勿关闭应用。";
+-"account.signin.footer" = "凭据通过 iOS Security.framework 保存在本机 Keychain（AfterFirstUnlockThisDeviceOnly）；若当前安装方式无法使用 Keychain，则改存于本应用沙盒内的私有文件，并受 iOS 数据保护（Data Protection）加密保护。凭据仅用于直连 Apple 官方认证与购买下载接口。首次登录会自动下载并缓存约 35 MB 苹果签名资产。";
++"account.signin.footer" = "密码和验证码不会保存。Apple 会话存入本机钥匙串；如果钥匙串不可用，仅保存在内存中。会话过期后请重新登录。首次登录会下载约 35 MB 的 Apple 签名资源。";
+ 
+ "account.environment.section" = "存储与本机环境";
+ "account.environment.device_guid" = "持久化设备 GUID";
