@@ -1,6 +1,1508 @@
+diff --git a/crates/ipatool-core/src/adi/assets.rs b/crates/ipatool-core/src/adi/assets.rs
+index 1aba212..8d28e77 100644
+--- a/crates/ipatool-core/src/adi/assets.rs
++++ b/crates/ipatool-core/src/adi/assets.rs
+@@ -16,8 +16,10 @@ use crate::client::AppleClient;
+ use crate::error::ClientError;
+ use crate::ipa::partial_zip;
+ use crate::sap::hex_digest;
++use crate::signing_assets::{CacheState, check_files};
+ 
+ const APK_URL: &str = "https://apps.mzstatic.com/content/android-apple-music-apk/applemusic.apk";
++pub(crate) const CACHE_SUBDIR: &str = "adi-assets";
+ 
+ /// Cap on any single extracted `.so` entry (all are < 8 MB uncompressed).
+ const MAX_ENTRY_SIZE: u64 = 16 << 20;
+@@ -73,24 +75,27 @@ pub async fn load(client: &AppleClient, cache_dir: &Path) -> Result<Bundle, Clie
+ }
+ 
+ pub async fn download(client: &AppleClient) -> Result<Bundle, ClientError> {
++    download_with_http(client.http(), true).await
++}
++
++pub(crate) async fn download_with_http(
++    http: &reqwest::Client,
++    allow_full_archive: bool,
++) -> Result<Bundle, ClientError> {
+     tracing::info!("downloading Apple ADI assets");
+ 
+     let members: Vec<&str> = REQUIRED.iter().map(|s| s.member).collect();
+-    let entries = match partial_zip::read_remote_entries(
+-        client.http(),
+-        APK_URL,
+-        &members,
+-        MAX_ENTRY_SIZE,
+-    )
+-    .await
++    let entries = match partial_zip::read_remote_entries(http, APK_URL, &members, MAX_ENTRY_SIZE)
++        .await
+     {
+         Ok(entries) => entries,
+-        Err(range_err) => {
++        Err(range_err) if allow_full_archive => {
+             tracing::debug!(
+                 "range fetch of Apple ADI assets failed ({range_err}); falling back to full download"
+             );
+-            download_full_archive(client, &members).await?
++            download_full_archive(http, &members).await?
+         }
++        Err(e) => return Err(e),
+     };
+ 
+     let bundle = assemble_from_members(entries)?;
+@@ -102,10 +107,10 @@ pub async fn download(client: &AppleClient) -> Result<Bundle, ClientError> {
+ }
+ 
+ async fn download_full_archive(
+-    client: &AppleClient,
++    http: &reqwest::Client,
+     members: &[&str],
+ ) -> Result<HashMap<String, Vec<u8>>, ClientError> {
+-    let response = client.http().get(APK_URL).send().await?;
++    let response = http.get(APK_URL).send().await?;
+     if !response.status().is_success() {
+         return Err(ClientError::Adi(format!(
+             "Apple ADI archive download returned HTTP {}",
+@@ -215,6 +220,17 @@ fn cache_path(directory: &Path, name: &str) -> PathBuf {
+     directory.join(name)
+ }
+ 
++pub(crate) fn cache_state(directory: &Path) -> CacheState {
++    check_files(
++        directory,
++        REQUIRED.iter().map(|spec| (spec.name, spec.size, spec.digest)),
++    )
++}
++
++pub(crate) fn installed_size_bytes() -> u64 {
++    REQUIRED.iter().map(|spec| spec.size as u64).sum()
++}
++
+ fn read_cache(directory: &Path) -> Result<Bundle, ClientError> {
+     let mut found = HashMap::with_capacity(REQUIRED.len());
+     for spec in REQUIRED {
+@@ -237,7 +253,7 @@ fn unique_temp_path(path: &Path) -> PathBuf {
+     PathBuf::from(name)
+ }
+ 
+-fn write_cache(directory: &Path, bundle: &Bundle) -> Result<(), ClientError> {
++pub(crate) fn write_cache(directory: &Path, bundle: &Bundle) -> Result<(), ClientError> {
+     std::fs::create_dir_all(directory)
+         .map_err(|e| ClientError::Adi(format!("create ADI asset cache: {e}")))?;
+ 
+diff --git a/crates/ipatool-core/src/adi/mod.rs b/crates/ipatool-core/src/adi/mod.rs
+index 5d847dd..1077eba 100644
+--- a/crates/ipatool-core/src/adi/mod.rs
++++ b/crates/ipatool-core/src/adi/mod.rs
+@@ -78,7 +78,7 @@ pub async fn new_default_provider(
+     state_dir: &Path,
+ ) -> Result<Arc<dyn AmdProvider>, ClientError> {
+     let cache_dir = client.cache_dir().to_path_buf();
+-    let bundle = assets::load(client, &cache_dir.join("adi-assets")).await?;
++    let bundle = assets::load(client, &cache_dir.join(assets::CACHE_SUBDIR)).await?;
+     let machine = machine::Machine::open(client, &cache_dir, state_dir, &bundle).await?;
+     Ok(Arc::new(machine))
+ }
+diff --git a/crates/ipatool-core/src/api/auth.rs b/crates/ipatool-core/src/api/auth.rs
+index c387337..87ffd0e 100644
+--- a/crates/ipatool-core/src/api/auth.rs
++++ b/crates/ipatool-core/src/api/auth.rs
+@@ -12,7 +12,7 @@ const MAX_REDIRECTS: u32 = 5;
+ const AUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+ 
+ /// Header carrying the SAP signature over the request body.
+-const ACTION_SIGNATURE_HEADER: &str = "X-Apple-ActionSignature";
++pub(crate) const ACTION_SIGNATURE_HEADER: &str = "X-Apple-ActionSignature";
+ 
+ pub async fn login(
+     client: &AppleClient,
+diff --git a/crates/ipatool-core/src/api/mod.rs b/crates/ipatool-core/src/api/mod.rs
+index 978e52c..4fc3fd6 100644
+--- a/crates/ipatool-core/src/api/mod.rs
++++ b/crates/ipatool-core/src/api/mod.rs
+@@ -3,6 +3,7 @@ pub mod bag;
+ pub mod download;
+ pub mod lookup;
+ pub mod purchase;
++pub mod purchases;
+ pub mod reauth;
+ pub mod search;
+ pub mod versions;
+diff --git a/crates/ipatool-core/src/api/purchases.rs b/crates/ipatool-core/src/api/purchases.rs
+new file mode 100644
+index 0000000..9c98b36
+--- /dev/null
++++ b/crates/ipatool-core/src/api/purchases.rs
+@@ -0,0 +1,1347 @@
++//! Apple App Store purchased / owned apps history (`MZPurchaseDaap` / DMAP).
++//!
++//! Queries Apple's cloud purchase-history DAAP service across both the mobile
++//! Configurator storefront flavor (`,34`) and the Mac App Store flavor (`,13`),
++//! returning owned iPhone, iPad, Apple Arcade, tvOS, visionOS, and macOS apps —
++//! including delisted applications that no longer appear in public App Store
++//! search or lookup endpoints.
++
++use std::cmp::Ordering;
++use std::collections::HashMap;
++use std::io::Read;
++use std::time::Duration;
++
++use base64::Engine;
++use flate2::read::GzDecoder;
++use serde::{Deserialize, Serialize};
++use time::{Month, OffsetDateTime, UtcOffset, Weekday};
++
++use super::auth::ACTION_SIGNATURE_HEADER;
++use crate::client::AppleClient;
++use crate::error::{ClientError, StoreError};
++use crate::model::app::{App, UNKNOWN_PRICE};
++use crate::model::{Account, Platform};
++use crate::sap::ActionSigner;
++
++const PURCHASE_DAAP_BASE_URL: &str =
++    "https://pd.itunes.apple.com/WebObjects/MZPurchaseDaap.woa/purchase";
++
++/// Used by the HTTP client's redirect policy: an authenticated purchase-history
++/// request is only sent to Apple's original endpoint, never to a redirect.
++pub(crate) fn is_purchase_history_endpoint(url: &url::Url) -> bool {
++    url.host_str() == Some("pd.itunes.apple.com")
++        && url.path().starts_with("/WebObjects/MZPurchaseDaap.woa/purchase/")
++}
++const DAAP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
++const MAX_DAAP_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
++const MAX_DMAP_DEPTH: usize = 16;
++
++const MEDIA_KIND_IOS_APP: u64 = 131_072;
++const MEDIA_KIND_ARCADE_APP: u64 = 262_144;
++const MEDIA_KIND_MAC_APP: u64 = 67_108_864;
++
++/// Storefront flavors queried to cover both mobile (iOS/iPadOS/tvOS/visionOS)
++/// and native macOS software purchases.
++const PURCHASE_STOREFRONT_FLAVORS: [&str; 2] = ["34", "13"];
++
++pub const DEFAULT_PURCHASES_LIMIT: usize = 25;
++
++/// An application owned by the authenticated Apple Account, as reported by
++/// Apple's purchase-history DAAP database (including delisted apps).
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct PurchasedApp {
++    pub id: i64,
++    pub bundle_id: String,
++    pub name: String,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub version: Option<String>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub artwork_url: Option<String>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub purchase_date: Option<String>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub purchase_date_unix: Option<i64>,
++    /// Platforms reported by Apple's purchase-history device mask (`aeMk` / `aeSS`).
++    /// May be empty for legacy delisted apps or tvOS-only titles whose device bit
++    /// is not encoded in `aeSS`.
++    #[serde(default)]
++    pub platforms: Vec<Platform>,
++}
++
++impl PurchasedApp {
++    pub fn supports_platform(&self, platform: Platform) -> bool {
++        self.platforms.contains(&platform)
++    }
++
++    /// Preferred default download platform based on reported ownership bits
++    /// (falling back to [`Platform::IPhone`] when Apple omitted device bits).
++    pub fn default_platform(&self) -> Platform {
++        self.platforms.first().copied().unwrap_or(Platform::IPhone)
++    }
++
++    /// Constructs a local [`PurchasedApp`] snapshot stamped with the current UTC time
++    /// when a license is newly claimed in a client session.
++    pub fn from_newly_purchased(app: &App, platform: Platform) -> Self {
++        let now = OffsetDateTime::now_utc();
++        let artwork_url = ["artworkUrl512", "artworkUrl100", "artworkUrl60"]
++            .into_iter()
++            .find_map(|key| {
++                app.extra
++                    .get(key)
++                    .and_then(serde_json::Value::as_str)
++                    .map(str::trim)
++                    .filter(|s| !s.is_empty())
++                    .map(String::from)
++            });
++        Self {
++            id: app.id,
++            bundle_id: app.bundle_id.clone(),
++            name: app.name.clone(),
++            version: app.version.clone(),
++            artwork_url,
++            purchase_date: Some(format_iso8601_utc(now)),
++            purchase_date_unix: Some(now.unix_timestamp()),
++            platforms: vec![platform],
++        }
++    }
++
++    /// Converts this purchased record into a core [`App`] suitable for download
++    /// and version-history flows without requiring a public storefront lookup.
++    pub fn to_app(&self) -> App {
++        App {
++            id: self.id,
++            bundle_id: self.bundle_id.clone(),
++            name: self.name.clone(),
++            version: self.version.clone(),
++            price: UNKNOWN_PRICE,
++            extra: HashMap::new(),
++        }
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
++pub struct ListPurchasesOutput {
++    pub count: usize,
++    pub total_count: usize,
++    pub page: usize,
++    pub apps: Vec<PurchasedApp>,
++}
++
++/// Fetches, merges, and sorts (newest purchase first) all apps owned by `account`
++/// across mobile (`,34`) and Mac (`,13`) storefronts.
++///
++/// Overlaps both unsigned DAAP `/login` requests with SAP session establishment,
++/// then fetches both storefronts' `/update` and `/items` streams concurrently.
++pub async fn list_all_purchases(
++    client: &AppleClient,
++    account: &Account,
++) -> Result<Vec<PurchasedApp>, ClientError> {
++    list_all_purchases_at(client, account, PURCHASE_DAAP_BASE_URL, None).await
++}
++
++/// Finds the exact App Store ID in the signed-in account's own purchase history.
++/// For an unlisted mobile app this does not depend on the public store catalogue.
++/// Apple still makes the final entitlement and availability decision on download.
++pub async fn find_purchased_app_by_id(
++    client: &AppleClient,
++    account: &Account,
++    id: i64,
++    platform: Platform,
++) -> Result<Option<PurchasedApp>, ClientError> {
++    if id <= 0 {
++        return Ok(None);
++    }
++    // A mobile lookup should not fail because the account cannot use the Mac store.
++    let flavor = if platform == Platform::MacOS {
++        PURCHASE_STOREFRONT_FLAVORS[1]
++    } else {
++        PURCHASE_STOREFRONT_FLAVORS[0]
++    };
++    let store_front = format!("{},{flavor}", storefront_base(&account.store_front)?);
++    let (session, signer) = tokio::try_join!(
++        daap_login_at(client, account, &store_front, PURCHASE_DAAP_BASE_URL),
++        async {
++            let bag = crate::api::bag::fetch_bag(client).await?;
++            crate::sap::new_default_signer(client, &bag.sap, client.hardware_id()).await
++        }
++    )?;
++    let apps = fetch_storefront_items_at(
++        client,
++        account,
++        &store_front,
++        session,
++        &signer,
++        PURCHASE_DAAP_BASE_URL,
++    )
++    .await?;
++    Ok(select_purchased_id(apps, id, platform))
++}
++
++fn select_purchased_id(
++    apps: Vec<PurchasedApp>,
++    id: i64,
++    platform: Platform,
++) -> Option<PurchasedApp> {
++    apps.into_iter().find(|app| {
++        app.id == id
++            && !app.bundle_id.trim().is_empty()
++            // Older records can omit platform flags; let Apple check the requested binary.
++            && (app.platforms.is_empty() || app.supports_platform(platform))
++    })
++}
++
++async fn list_all_purchases_at(
++    client: &AppleClient,
++    account: &Account,
++    base_url: &str,
++    provided_signer: Option<&dyn ActionSigner>,
++) -> Result<Vec<PurchasedApp>, ClientError> {
++    let base_sf = storefront_base(&account.store_front)?;
++    let sf_mobile = format!("{base_sf},{}", PURCHASE_STOREFRONT_FLAVORS[0]);
++    let sf_mac = format!("{base_sf},{}", PURCHASE_STOREFRONT_FLAVORS[1]);
++
++    let (mobile_session, mac_session, owned_signer) = tokio::try_join!(
++        daap_login_at(client, account, &sf_mobile, base_url),
++        daap_login_at(client, account, &sf_mac, base_url),
++        async {
++            if provided_signer.is_some() {
++                return Ok(None);
++            }
++            let bag = crate::api::bag::fetch_bag(client).await?;
++            let signer =
++                crate::sap::new_default_signer(client, &bag.sap, client.hardware_id()).await?;
++            Ok(Some(signer))
++        }
++    )?;
++
++    let signer: &dyn ActionSigner = match provided_signer {
++        Some(s) => s,
++        None => owned_signer
++            .as_ref()
++            .expect("default signer initialized when none provided"),
++    };
++
++    let (mobile_apps, mac_apps) = tokio::try_join!(
++        fetch_storefront_items_at(
++            client,
++            account,
++            &sf_mobile,
++            mobile_session,
++            signer,
++            base_url
++        ),
++        fetch_storefront_items_at(client, account, &sf_mac, mac_session, signer, base_url),
++    )?;
++
++    Ok(finalize_purchased_apps(mobile_apps, mac_apps))
++}
++
++/// Resolves an owned app by case-insensitive `bundle_id` from `account`'s purchase
++/// history — allowing CLI workflows (`ipatool download -b ...`, `ipatool version list -b ...`)
++/// to locate delisted apps that return 404 on the public iTunes Lookup API.
++pub async fn find_purchased_app_by_bundle_id(
++    client: &AppleClient,
++    account: &Account,
++    bundle_id: &str,
++    preferred_platform: Option<Platform>,
++) -> Result<Option<PurchasedApp>, ClientError> {
++    let target = bundle_id.trim();
++    if target.is_empty() {
++        return Ok(None);
++    }
++    let apps = list_all_purchases(client, account).await?;
++    Ok(select_matching_bundle(&apps, target, preferred_platform))
++}
++
++pub(crate) fn select_matching_bundle(
++    apps: &[PurchasedApp],
++    bundle_id: &str,
++    preferred_platform: Option<Platform>,
++) -> Option<PurchasedApp> {
++    if let Some(plat) = preferred_platform
++        && let Some(exact) = apps
++            .iter()
++            .find(|a| a.bundle_id.eq_ignore_ascii_case(bundle_id) && a.supports_platform(plat))
++    {
++        return Some(exact.clone());
++    }
++    apps.iter()
++        .find(|a| a.bundle_id.eq_ignore_ascii_case(bundle_id))
++        .cloned()
++}
++
++/// Filters a slice of purchased apps in memory by optional `platform` and case-insensitive
++/// `search` substring (matching app name, bundle ID, or numeric Adam ID), then paginates
++/// when `limit` is `Some(limit)`.
++pub fn filter_and_paginate_purchases(
++    apps: &[PurchasedApp],
++    platform: Option<Platform>,
++    search: Option<&str>,
++    page: usize,
++    limit: Option<usize>,
++) -> ListPurchasesOutput {
++    let page = if limit.is_none() { 1 } else { page.max(1) };
++    let query = search
++        .map(str::trim)
++        .filter(|s| !s.is_empty())
++        .map(str::to_lowercase);
++
++    let filtered: Vec<&PurchasedApp> = apps
++        .iter()
++        .filter(|app| match platform {
++            Some(p) => app.supports_platform(p),
++            None => true,
++        })
++        .filter(|app| match query.as_deref() {
++            Some(q) => {
++                app.name.to_lowercase().contains(q)
++                    || app.bundle_id.to_lowercase().contains(q)
++                    || app.id.to_string().contains(q)
++            }
++            None => true,
++        })
++        .collect();
++
++    let total_count = filtered.len();
++    let paged = match limit {
++        Some(lim) if lim > 0 => {
++            let start = page
++                .saturating_sub(1)
++                .checked_mul(lim)
++                .unwrap_or(total_count);
++            filtered
++                .into_iter()
++                .skip(start)
++                .take(lim)
++                .cloned()
++                .collect()
++        }
++        Some(_) => Vec::new(),
++        None => filtered.into_iter().cloned().collect(),
++    };
++
++    ListPurchasesOutput {
++        count: paged.len(),
++        total_count,
++        page,
++        apps: paged,
++    }
++}
++
++fn storefront_base(store_front: &str) -> Result<&str, ClientError> {
++    let base = store_front.split(',').next().unwrap_or("").trim();
++    if base.is_empty() {
++        return Err(ClientError::UnexpectedResponse(
++            "account storefront is empty; re-run `ipatool auth login`".into(),
++        ));
++    }
++    Ok(base)
++}
++
++fn media_kind_query() -> String {
++    format!(
++        "('com.apple.itunes.extended\\-media\\-kind:{MEDIA_KIND_IOS_APP}',\
++         'com.apple.itunes.extended\\-media\\-kind:{MEDIA_KIND_ARCADE_APP}',\
++         'com.apple.itunes.extended\\-media\\-kind:{MEDIA_KIND_MAC_APP}')"
++    )
++}
++
++async fn daap_login_at(
++    client: &AppleClient,
++    account: &Account,
++    store_front: &str,
++    base_url: &str,
++) -> Result<u32, ClientError> {
++    let url = format!("{}/login", base_url.trim_end_matches('/'));
++    let now = OffsetDateTime::now_utc();
++    let data = send_daap_post(
++        client,
++        &url,
++        account,
++        store_front,
++        None,
++        Vec::new(),
++        now,
++        None,
++        "purchase history login",
++    )
++    .await?;
++
++    let session_id = first_dmap_u32(&data, *b"mlid")?.ok_or_else(|| {
++        ClientError::UnexpectedResponse(
++            "purchase history login response did not contain a valid session ID".into(),
++        )
++    })?;
++    Ok(session_id)
++}
++
++async fn fetch_storefront_items_at(
++    client: &AppleClient,
++    account: &Account,
++    store_front: &str,
++    session_id: u32,
++    signer: &dyn ActionSigner,
++    base_url: &str,
++) -> Result<Vec<PurchasedApp>, ClientError> {
++    let base = base_url.trim_end_matches('/');
++    let query = media_kind_query();
++
++    let update_url = format!("{base}/update");
++    let update_body = format!("session-id={session_id}&revision-number=(null)&query={query}");
++    let update_data = send_daap_post(
++        client,
++        &update_url,
++        account,
++        store_front,
++        Some("application/x-www-form-urlencoded"),
++        update_body.into_bytes(),
++        OffsetDateTime::now_utc(),
++        Some(signer),
++        "purchase history update",
++    )
++    .await?;
++
++    let revision = first_dmap_u32(&update_data, *b"musr")?.ok_or_else(|| {
++        ClientError::UnexpectedResponse(
++            "purchase history update response did not contain a valid revision".into(),
++        )
++    })?;
++
++    let now = OffsetDateTime::now_utc();
++    let items_url = format!("{base}/databases/{revision}/items");
++    let items_body =
++        build_dmap_items_request_body(session_id, revision, &query, now.unix_timestamp());
++    let items_data = send_daap_post(
++        client,
++        &items_url,
++        account,
++        store_front,
++        Some("application/x-dmap-tagged"),
++        items_body,
++        now,
++        Some(signer),
++        "purchase history items",
++    )
++    .await?;
++
++    parse_purchased_apps(&items_data)
++}
++
++#[allow(clippy::too_many_arguments)]
++async fn send_daap_post(
++    client: &AppleClient,
++    url: &str,
++    account: &Account,
++    store_front: &str,
++    content_type: Option<&str>,
++    body: Vec<u8>,
++    now: OffsetDateTime,
++    signer: Option<&dyn ActionSigner>,
++    label: &str,
++) -> Result<Vec<u8>, ClientError> {
++    let utc = now.to_offset(UtcOffset::UTC);
++    let client_time = format_iso8601_utc(utc);
++    let http_date = format_http_date(utc);
++
++    let mut req = client
++        .http()
++        .post(url)
++        .timeout(DAAP_REQUEST_TIMEOUT)
++        .header("Accept", "*/*")
++        .header("Accept-Encoding", "gzip")
++        .header("Accept-Language", "en-us")
++        .header("Client-Cloud-DAAP-Request-Reason", "5")
++        .header("Client-Cloud-Purchase-Daap-Version", "1.1/Configurator-2.0")
++        .header("Client-DAAP-Version", "3.12")
++        // Akamai rejects empty POSTs (such as `/login`) with HTTP 411 Length Required
++        // unless `Content-Length: 0` is sent explicitly.
++        .header(reqwest::header::CONTENT_LENGTH, body.len())
++        .header("Date", http_date)
++        .header("iCloud-DSID", &account.directory_services_id)
++        .header("X-Apple-I-Client-Time", client_time)
++        .header("X-Apple-I-Locale", "en_US")
++        .header("X-Apple-I-TimeZone", "UTC")
++        .header("X-Apple-Store-Front", store_front)
++        .header("X-Apple-TZ", "0")
++        .header("X-Dsid", &account.directory_services_id)
++        .header("X-Guid", client.guid())
++        .header("X-Token", &account.password_token);
++
++    if let Some(ct) = content_type {
++        req = req.header("Content-Type", ct);
++    }
++
++    if let Some(signer) = signer {
++        let sig = signer.sign(&body)?;
++        let encoded = base64::engine::general_purpose::STANDARD.encode(&sig);
++        req = req.header(ACTION_SIGNATURE_HEADER, encoded);
++    }
++
++    let mut resp = req.body(body).send().await?;
++    let status = resp.status();
++    if status == reqwest::StatusCode::UNAUTHORIZED {
++        return Err(ClientError::Store(StoreError::PasswordTokenExpired));
++    }
++    if status != reqwest::StatusCode::OK {
++        return Err(ClientError::UnexpectedResponse(format!(
++            "{label} request returned HTTP {status}"
++        )));
++    }
++
++    let is_gzip = resp
++        .headers()
++        .get(reqwest::header::CONTENT_ENCODING)
++        .and_then(|v| v.to_str().ok())
++        .is_some_and(|enc| {
++            enc.split(',').any(|part| {
++                part.trim().eq_ignore_ascii_case("gzip")
++                    || part.trim().eq_ignore_ascii_case("x-gzip")
++            })
++        });
++
++    let mut raw = Vec::new();
++    while let Some(chunk) = resp.chunk().await? {
++        if raw.len().saturating_add(chunk.len()) > MAX_DAAP_RESPONSE_BYTES {
++            return Err(ClientError::UnexpectedResponse(
++                "purchase history response exceeds the size limit".into(),
++            ));
++        }
++        raw.extend_from_slice(&chunk);
++    }
++    let data = if is_gzip {
++        decompress_gzip_bounded(&raw)?
++    } else {
++        raw
++    };
++
++    check_dmap_status(label, &data)?;
++    Ok(data)
++}
++
++fn decompress_gzip_bounded(compressed: &[u8]) -> Result<Vec<u8>, ClientError> {
++    let mut decoder = GzDecoder::new(compressed).take((MAX_DAAP_RESPONSE_BYTES as u64) + 1);
++    let mut out = Vec::new();
++    decoder.read_to_end(&mut out).map_err(|e| {
++        ClientError::UnexpectedResponse(format!(
++            "failed to decompress gzipped purchase history response: {e}"
++        ))
++    })?;
++    if out.len() > MAX_DAAP_RESPONSE_BYTES {
++        return Err(ClientError::UnexpectedResponse(
++            "decompressed purchase history response exceeds 32 MiB limit".into(),
++        ));
++    }
++    Ok(out)
++}
++
++pub(crate) fn build_dmap_items_request_body(
++    session_id: u32,
++    revision: u32,
++    query: &str,
++    now_unix: i64,
++) -> Vec<u8> {
++    let ts = u32::try_from(now_unix.max(0)).unwrap_or(u32::MAX);
++    let mut inner = Vec::with_capacity(73 + query.len());
++    push_dmap_u32(&mut inner, *b"mstc", ts);
++    push_dmap_u32(&mut inner, *b"mlid", session_id);
++    push_dmap_u8(&mut inner, *b"mikd", 2);
++    push_dmap_u32(&mut inner, *b"musr", revision);
++    push_dmap_u32(&mut inner, *b"mder", 0);
++    push_dmap_bytes(&mut inner, *b"mque", query.as_bytes());
++    push_dmap_bytes(&mut inner, *b"aetl", &[]);
++
++    let mut out = Vec::with_capacity(8 + inner.len());
++    push_dmap_bytes(&mut out, *b"adsr", &inner);
++    out
++}
++
++fn push_dmap_bytes(buf: &mut Vec<u8>, tag: [u8; 4], payload: &[u8]) {
++    buf.extend_from_slice(&tag);
++    buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
++    buf.extend_from_slice(payload);
++}
++
++fn push_dmap_u8(buf: &mut Vec<u8>, tag: [u8; 4], value: u8) {
++    push_dmap_bytes(buf, tag, &[value]);
++}
++
++fn push_dmap_u32(buf: &mut Vec<u8>, tag: [u8; 4], value: u32) {
++    push_dmap_bytes(buf, tag, &value.to_be_bytes());
++}
++
++fn check_dmap_status(label: &str, data: &[u8]) -> Result<(), ClientError> {
++    if let Some(status) = first_dmap_u64(data, *b"mstt")? {
++        if status == 401 {
++            return Err(ClientError::Store(StoreError::PasswordTokenExpired));
++        }
++        if status != 200 {
++            return Err(ClientError::UnexpectedResponse(format!(
++                "{label} response returned DAAP status {status}"
++            )));
++        }
++    }
++    Ok(())
++}
++
++fn first_dmap_u32(data: &[u8], target: [u8; 4]) -> Result<Option<u32>, ClientError> {
++    match first_dmap_u64(data, target)? {
++        Some(v) => u32::try_from(v).map(Some).map_err(|_| {
++            ClientError::UnexpectedResponse(format!(
++                "DMAP tag {} exceeds u32 range: {v}",
++                String::from_utf8_lossy(&target)
++            ))
++        }),
++        None => Ok(None),
++    }
++}
++
++fn first_dmap_u64(data: &[u8], target: [u8; 4]) -> Result<Option<u64>, ClientError> {
++    let mut found: Option<u64> = None;
++    walk_dmap(data, 0, &mut |tag, payload| {
++        if found.is_some() || tag != target {
++            return Ok(());
++        }
++        found = Some(decode_dmap_uint(tag, payload)?);
++        Ok(())
++    })?;
++    Ok(found)
++}
++
++pub(crate) fn parse_purchased_apps(data: &[u8]) -> Result<Vec<PurchasedApp>, ClientError> {
++    let mut items = Vec::new();
++    walk_dmap(data, 0, &mut |tag, payload| {
++        if tag != *b"mlit" {
++            return Ok(());
++        }
++        let app = parse_single_purchased_app(payload)?;
++        if app.id > 0 {
++            items.push(app);
++        }
++        Ok(())
++    })?;
++    Ok(items)
++}
++
++fn parse_single_purchased_app(data: &[u8]) -> Result<PurchasedApp, ClientError> {
++    let mut id: i64 = 0;
++    let mut bundle_id = String::new();
++    let mut localized_name = String::new();
++    let mut fallback_name = String::new();
++    let mut version: Option<String> = None;
++    let mut artwork_url: Option<String> = None;
++    let mut artwork_template: Option<String> = None;
++    let mut purchase_date_unix: Option<i64> = None;
++    let mut media_kind: u64 = 0;
++    let mut supported_products: u64 = 0;
++
++    walk_dmap(data, 0, &mut |tag, payload| {
++        match &tag {
++            b"aeMk" => {
++                media_kind = decode_dmap_uint(tag, payload)?;
++            }
++            b"aeSS" => {
++                supported_products = decode_dmap_uint(tag, payload)?;
++            }
++            b"aeSI" => {
++                id = decode_dmap_i64(tag, payload)?;
++            }
++            b"aeBI" => {
++                bundle_id = String::from_utf8_lossy(payload).trim().to_string();
++            }
++            b"aeLN" => {
++                localized_name = String::from_utf8_lossy(payload).trim().to_string();
++            }
++            b"minm" => {
++                fallback_name = String::from_utf8_lossy(payload).trim().to_string();
++            }
++            b"aePd" => {
++                let s = String::from_utf8_lossy(payload).trim().to_string();
++                version = (!s.is_empty()).then_some(s);
++            }
++            b"aeCa" => {
++                let s = String::from_utf8_lossy(payload).trim().to_string();
++                if s.starts_with("https://") || s.starts_with("http://") {
++                    artwork_url = Some(s);
++                }
++            }
++            b"aecA" => {
++                let s = String::from_utf8_lossy(payload).trim().to_string();
++                if s.starts_with("https://") || s.starts_with("http://") {
++                    artwork_template = Some(s);
++                }
++            }
++            b"asdp" => {
++                if let Ok(raw) = decode_dmap_uint(tag, payload)
++                    && let Ok(secs) = i64::try_from(raw)
++                    && secs > 0
++                {
++                    purchase_date_unix = Some(secs);
++                }
++            }
++            _ => {}
++        }
++        Ok(())
++    })?;
++
++    let artwork_url = artwork_url.or_else(|| {
++        artwork_template.map(|tpl| {
++            tpl.replace("{w}", "512")
++                .replace("{h}", "512")
++                .replace("{f}", "jpg")
++        })
++    });
++
++    let name = if !localized_name.is_empty() {
++        localized_name
++    } else if !fallback_name.is_empty() {
++        fallback_name
++    } else if !bundle_id.is_empty() {
++        bundle_id.clone()
++    } else {
++        format!("App {id}")
++    };
++
++    let mut platforms = Vec::new();
++    match media_kind {
++        MEDIA_KIND_MAC_APP => {
++            platforms.push(Platform::MacOS);
++        }
++        MEDIA_KIND_IOS_APP | MEDIA_KIND_ARCADE_APP => {
++            for (mask, plat) in [
++                (1u64, Platform::IPhone),
++                (2u64, Platform::IPad),
++                (16u64, Platform::VisionOS),
++                (8u64, Platform::MacOS),
++            ] {
++                if supported_products & mask != 0 {
++                    platforms.push(plat);
++                }
++            }
++        }
++        _ => {}
++    }
++
++    let purchase_date = purchase_date_unix
++        .and_then(|ts| OffsetDateTime::from_unix_timestamp(ts).ok())
++        .map(format_iso8601_utc);
++
++    Ok(PurchasedApp {
++        id,
++        bundle_id,
++        name,
++        version,
++        artwork_url,
++        purchase_date,
++        purchase_date_unix,
++        platforms,
++    })
++}
++
++fn decode_dmap_uint(tag: [u8; 4], payload: &[u8]) -> Result<u64, ClientError> {
++    match payload.len() {
++        1 => Ok(u64::from(payload[0])),
++        2 => Ok(u64::from(u16::from_be_bytes(payload.try_into().unwrap()))),
++        4 => Ok(u64::from(u32::from_be_bytes(payload.try_into().unwrap()))),
++        8 => Ok(u64::from_be_bytes(payload.try_into().unwrap())),
++        other => Err(ClientError::UnexpectedResponse(format!(
++            "owned app tag {} has invalid integer length {other}",
++            String::from_utf8_lossy(&tag)
++        ))),
++    }
++}
++
++fn decode_dmap_i64(tag: [u8; 4], payload: &[u8]) -> Result<i64, ClientError> {
++    match payload.len() {
++        4 => Ok(i64::from(u32::from_be_bytes(payload.try_into().unwrap()))),
++        8 => {
++            let raw = u64::from_be_bytes(payload.try_into().unwrap());
++            i64::try_from(raw).map_err(|_| {
++                ClientError::UnexpectedResponse(format!(
++                    "owned app tag {} exceeds i64: {raw}",
++                    String::from_utf8_lossy(&tag)
++                ))
++            })
++        }
++        other => Err(ClientError::UnexpectedResponse(format!(
++            "owned app tag {} has invalid integer length {other}",
++            String::from_utf8_lossy(&tag)
++        ))),
++    }
++}
++
++fn finalize_purchased_apps(
++    mobile_apps: Vec<PurchasedApp>,
++    mac_apps: Vec<PurchasedApp>,
++) -> Vec<PurchasedApp> {
++    let mut combined = Vec::with_capacity(mobile_apps.len() + mac_apps.len());
++    combined.extend(mobile_apps);
++    combined.extend(mac_apps);
++    let mut merged = merge_purchased_apps(combined);
++    sort_purchased_apps_by_date(&mut merged);
++    merged
++}
++
++fn merge_purchased_apps(apps: Vec<PurchasedApp>) -> Vec<PurchasedApp> {
++    let mut merged: Vec<PurchasedApp> = Vec::with_capacity(apps.len());
++    let mut index_by_id: HashMap<i64, usize> = HashMap::with_capacity(apps.len());
++
++    for app in apps {
++        if let Some(&idx) = index_by_id.get(&app.id) {
++            let existing = &mut merged[idx];
++            for plat in app.platforms {
++                if !existing.platforms.contains(&plat) {
++                    existing.platforms.push(plat);
++                }
++            }
++            if app.purchase_date_unix > existing.purchase_date_unix {
++                existing.purchase_date_unix = app.purchase_date_unix;
++                existing.purchase_date = app.purchase_date;
++            }
++            if existing.bundle_id.is_empty() && !app.bundle_id.is_empty() {
++                existing.bundle_id = app.bundle_id;
++            }
++            if existing.version.is_none() && app.version.is_some() {
++                existing.version = app.version;
++            }
++            if existing.artwork_url.is_none() && app.artwork_url.is_some() {
++                existing.artwork_url = app.artwork_url;
++            }
++        } else {
++            index_by_id.insert(app.id, merged.len());
++            merged.push(app);
++        }
++    }
++
++    merged
++}
++
++fn sort_purchased_apps_by_date(apps: &mut [PurchasedApp]) {
++    // Stable sort: newest purchase timestamp first, missing timestamps last,
++    // preserving server order on ties.
++    apps.sort_by(
++        |left, right| match (left.purchase_date_unix, right.purchase_date_unix) {
++            (Some(l), Some(r)) => r.cmp(&l),
++            (Some(_), None) => Ordering::Less,
++            (None, Some(_)) => Ordering::Greater,
++            (None, None) => Ordering::Equal,
++        },
++    );
++}
++
++fn walk_dmap<'a, F>(data: &'a [u8], depth: usize, visit: &mut F) -> Result<(), ClientError>
++where
++    F: FnMut([u8; 4], &'a [u8]) -> Result<(), ClientError>,
++{
++    if depth > MAX_DMAP_DEPTH {
++        return Err(ClientError::UnexpectedResponse(
++            "DMAP nesting is too deep".into(),
++        ));
++    }
++
++    let mut offset = 0usize;
++    while offset < data.len() {
++        if data.len() - offset < 8 {
++            return Err(ClientError::UnexpectedResponse(format!(
++                "truncated DMAP tag header at byte {offset}"
++            )));
++        }
++
++        let tag: [u8; 4] = data[offset..offset + 4].try_into().unwrap();
++        let len = u32::from_be_bytes(data[offset + 4..offset + 8].try_into().unwrap()) as usize;
++        let payload_start = offset + 8;
++        let remaining = data.len() - payload_start;
++        if len > remaining {
++            return Err(ClientError::UnexpectedResponse(format!(
++                "DMAP tag {} length {len} exceeds remaining response length {remaining}",
++                String::from_utf8_lossy(&tag)
++            )));
++        }
++
++        let end = payload_start + len;
++        let payload = &data[payload_start..end];
++        visit(tag, payload)?;
++
++        if is_dmap_container(&tag) {
++            walk_dmap(payload, depth + 1, visit)?;
++        }
++
++        offset = end;
++    }
++
++    Ok(())
++}
++
++const fn is_dmap_container(tag: &[u8; 4]) -> bool {
++    matches!(
++        tag,
++        b"adbs"
++            | b"adsr"
++            | b"aply"
++            | b"avdb"
++            | b"mbcl"
++            | b"mccr"
++            | b"mcty"
++            | b"mdcl"
++            | b"mlcl"
++            | b"mlog"
++            | b"msrv"
++            | b"mupd"
++    )
++}
++
++fn format_iso8601_utc(dt: OffsetDateTime) -> String {
++    let utc = dt.to_offset(UtcOffset::UTC);
++    format!(
++        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
++        utc.year(),
++        utc.month() as u8,
++        utc.day(),
++        utc.hour(),
++        utc.minute(),
++        utc.second()
++    )
++}
++
++fn format_http_date(dt: OffsetDateTime) -> String {
++    let utc = dt.to_offset(UtcOffset::UTC);
++    let weekday = match utc.weekday() {
++        Weekday::Monday => "Mon",
++        Weekday::Tuesday => "Tue",
++        Weekday::Wednesday => "Wed",
++        Weekday::Thursday => "Thu",
++        Weekday::Friday => "Fri",
++        Weekday::Saturday => "Sat",
++        Weekday::Sunday => "Sun",
++    };
++    let month = match utc.month() {
++        Month::January => "Jan",
++        Month::February => "Feb",
++        Month::March => "Mar",
++        Month::April => "Apr",
++        Month::May => "May",
++        Month::June => "Jun",
++        Month::July => "Jul",
++        Month::August => "Aug",
++        Month::September => "Sep",
++        Month::October => "Oct",
++        Month::November => "Nov",
++        Month::December => "Dec",
++    };
++    format!(
++        "{weekday}, {:02} {month} {:04} {:02}:{:02}:{:02} GMT",
++        utc.day(),
++        utc.year(),
++        utc.hour(),
++        utc.minute(),
++        utc.second()
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use std::io::Write;
++    use std::sync::Arc;
++    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
++
++    use flate2::Compression;
++    use flate2::write::GzEncoder;
++    use tokio::io::{AsyncReadExt, AsyncWriteExt};
++    use tokio::net::TcpListener;
++
++    use super::*;
++
++    struct StubSigner {
++        calls: AtomicUsize,
++    }
++
++    impl ActionSigner for StubSigner {
++        fn sign(&self, data: &[u8]) -> Result<Vec<u8>, ClientError> {
++            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
++            Ok(format!("sig:{}", data.len()).into_bytes())
++        }
++    }
++
++    fn dmap_tag(tag: [u8; 4], payload: &[u8]) -> Vec<u8> {
++        let mut out = Vec::with_capacity(8 + payload.len());
++        push_dmap_bytes(&mut out, tag, payload);
++        out
++    }
++
++    fn dmap_u32(tag: [u8; 4], val: u32) -> Vec<u8> {
++        dmap_tag(tag, &val.to_be_bytes())
++    }
++
++    fn dmap_u64(tag: [u8; 4], val: u64) -> Vec<u8> {
++        dmap_tag(tag, &val.to_be_bytes())
++    }
++
++    fn dmap_str(tag: [u8; 4], val: &str) -> Vec<u8> {
++        dmap_tag(tag, val.as_bytes())
++    }
++
++    fn make_mlit(
++        id: u64,
++        bundle_id: &str,
++        name: &str,
++        version: &str,
++        media_kind: u32,
++        products_mask: u32,
++        purchase_ts: Option<u32>,
++    ) -> Vec<u8> {
++        let mut inner = Vec::new();
++        inner.extend_from_slice(&dmap_u64(*b"aeSI", id));
++        inner.extend_from_slice(&dmap_str(*b"aeBI", bundle_id));
++        inner.extend_from_slice(&dmap_str(*b"aeLN", name));
++        if !version.is_empty() {
++            inner.extend_from_slice(&dmap_str(*b"aePd", version));
++        }
++        inner.extend_from_slice(&dmap_u32(*b"aeMk", media_kind));
++        inner.extend_from_slice(&dmap_u32(*b"aeSS", products_mask));
++        if let Some(ts) = purchase_ts {
++            inner.extend_from_slice(&dmap_u32(*b"asdp", ts));
++        }
++        dmap_tag(*b"mlit", &inner)
++    }
++
++    #[test]
++    fn formats_rfc7231_http_date_and_iso8601_utc() {
++        let dt = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
++        assert_eq!(format_iso8601_utc(dt), "2023-11-14T22:13:20Z");
++        assert_eq!(format_http_date(dt), "Tue, 14 Nov 2023 22:13:20 GMT");
++    }
++
++    #[test]
++    fn builds_valid_dmap_items_request_body() {
++        let query = media_kind_query();
++        let body = build_dmap_items_request_body(42, 99, &query, 1_700_000_000);
++        assert_eq!(
++            first_dmap_u32(&body, *b"mstc").unwrap(),
++            Some(1_700_000_000)
++        );
++        assert_eq!(first_dmap_u32(&body, *b"mlid").unwrap(), Some(42));
++        assert_eq!(first_dmap_u32(&body, *b"musr").unwrap(), Some(99));
++    }
++
++    #[test]
++    fn merges_mobile_and_mac_storefronts_sorts_by_date_and_filters() {
++        let mobile_raw = {
++            let mut mlcl = Vec::new();
++            // Delisted legacy / tvOS app with no aeSS device bits and no timestamp
++            mlcl.extend_from_slice(&make_mlit(
++                101,
++                "com.legacy.delisted",
++                "Delisted Classic",
++                "1.0",
++                131_072,
++                0,
++                None,
++            ));
++            // Universal app (iPhone + iPad + visionOS = 1 | 2 | 16 = 19)
++            mlcl.extend_from_slice(&make_mlit(
++                202,
++                "com.universal.suite",
++                "Universal Suite",
++                "3.4",
++                131_072,
++                19,
++                Some(1_700_000_200),
++            ));
++            // iPhone-only app
++            mlcl.extend_from_slice(&make_mlit(
++                303,
++                "com.dotgears.flap",
++                "Flappy Bird",
++                "1.2",
++                131_072,
++                1,
++                Some(1_700_000_300),
++            ));
++            dmap_tag(*b"adbs", &dmap_tag(*b"mlcl", &mlcl))
++        };
++
++        let mac_raw = {
++            let mut mlcl = Vec::new();
++            // Same universal app also returned in Mac storefront with Mac media kind
++            mlcl.extend_from_slice(&make_mlit(
++                202,
++                "com.universal.suite",
++                "Universal Suite",
++                "3.4",
++                67_108_864,
++                0,
++                Some(1_700_000_250),
++            ));
++            // Standalone Mac app (newest purchase)
++            mlcl.extend_from_slice(&make_mlit(
++                404,
++                "com.apple.dt.Xcode",
++                "Xcode",
++                "16.2",
++                67_108_864,
++                0,
++                Some(1_700_000_500),
++            ));
++            dmap_tag(*b"adbs", &dmap_tag(*b"mlcl", &mlcl))
++        };
++
++        let mobile = parse_purchased_apps(&mobile_raw).unwrap();
++        let mac = parse_purchased_apps(&mac_raw).unwrap();
++        let all = finalize_purchased_apps(mobile, mac);
++
++        // Ordered newest first, missing date last: 404 (500), 303 (300), 202 (250), 101 (None)
++        let ids: Vec<i64> = all.iter().map(|a| a.id).collect();
++        assert_eq!(ids, vec![404, 303, 202, 101]);
++
++        let universal = all.iter().find(|a| a.id == 202).unwrap();
++        assert_eq!(
++            universal.platforms,
++            vec![
++                Platform::IPhone,
++                Platform::IPad,
++                Platform::VisionOS,
++                Platform::MacOS
++            ]
++        );
++        assert_eq!(universal.purchase_date_unix, Some(1_700_000_250));
++        assert_eq!(all[0].default_platform(), Platform::MacOS);
++        assert_eq!(all[3].default_platform(), Platform::IPhone);
++
++        // Filtering by platform, search query, and pagination
++        let mac_only = filter_and_paginate_purchases(&all, Some(Platform::MacOS), None, 1, Some(1));
++        assert_eq!(mac_only.total_count, 2);
++        assert_eq!(mac_only.count, 1);
++        assert_eq!(mac_only.apps[0].id, 404);
++
++        let mac_page2 =
++            filter_and_paginate_purchases(&all, Some(Platform::MacOS), None, 2, Some(1));
++        assert_eq!(mac_page2.apps[0].id, 202);
++
++        let search_delisted = filter_and_paginate_purchases(&all, None, Some("flappy"), 1, None);
++        assert_eq!(search_delisted.total_count, 1);
++        assert_eq!(search_delisted.apps[0].bundle_id, "com.dotgears.flap");
++
++        // Lookup by bundle ID for delisted CLI fallback
++        let found = select_matching_bundle(&all, "COM.DOTGEARS.FLAP", Some(Platform::IPhone));
++        assert_eq!(found.map(|a| a.id), Some(303));
++    }
++
++    #[test]
++    fn maps_dmap_401_to_token_expired_keeps_403_as_refusal_and_handles_edge_frames() {
++        let unauthorized = dmap_tag(*b"mlog", &dmap_u32(*b"mstt", 401));
++        let err = check_dmap_status("login", &unauthorized).unwrap_err();
++        assert!(err.is_token_expired());
++
++        let forbidden = dmap_tag(*b"mlog", &dmap_u32(*b"mstt", 403));
++        let err = check_dmap_status("login", &forbidden).unwrap_err();
++        assert!(!err.is_token_expired());
++        assert!(err.to_string().contains("403"));
++
++        let truncated = b"adbs\x00\x00\x00\x10short";
++        let err = parse_purchased_apps(truncated).unwrap_err();
++        assert!(
++            err.to_string()
++                .contains("exceeds remaining response length")
++        );
++
++        // Non-ASCII unknown tag, malformed optional `asdp`, and artwork template (`aecA`) fallback.
++        let mut inner = Vec::new();
++        inner.extend_from_slice(&dmap_u64(*b"aeSI", 555));
++        inner.extend_from_slice(&dmap_str(*b"aeBI", "com.example.uber"));
++        inner.extend_from_slice(&dmap_str(*b"aeLN", "Über App"));
++        inner.extend_from_slice(&dmap_u32(*b"aeMk", 131_072));
++        inner.extend_from_slice(&dmap_u32(*b"aeSS", 1));
++        inner.extend_from_slice(&dmap_str(
++            *b"aecA",
++            "https://is1-ssl.mzstatic.com/image/thumb/AppIcon.png/{w}x{h}bb.{f}",
++        ));
++        inner.extend_from_slice(&dmap_tag([0xA9, b'n', b'a', b'm'], b"opaque"));
++        inner.extend_from_slice(&dmap_tag(*b"asdp", &[1, 2, 3]));
++        let body = dmap_tag(*b"adbs", &dmap_tag(*b"mlcl", &dmap_tag(*b"mlit", &inner)));
++        let parsed = parse_purchased_apps(&body).unwrap();
++        assert_eq!(parsed.len(), 1);
++        assert_eq!(parsed[0].purchase_date_unix, None);
++        assert_eq!(
++            parsed[0].artwork_url.as_deref(),
++            Some("https://is1-ssl.mzstatic.com/image/thumb/AppIcon.png/512x512bb.jpg")
++        );
++
++        // Direct `aeCa` takes precedence over `aecA` template.
++        inner.extend_from_slice(&dmap_str(
++            *b"aeCa",
++            "https://is1-ssl.mzstatic.com/image/thumb/DirectIcon.png/512x512bb.jpg",
++        ));
++        let body_direct = dmap_tag(*b"adbs", &dmap_tag(*b"mlcl", &dmap_tag(*b"mlit", &inner)));
++        let parsed_direct = parse_purchased_apps(&body_direct).unwrap();
++        assert_eq!(
++            parsed_direct[0].artwork_url.as_deref(),
++            Some("https://is1-ssl.mzstatic.com/image/thumb/DirectIcon.png/512x512bb.jpg")
++        );
++
++        // Unicode case-insensitive search and unbounded pagination ignore page > 1.
++        let matched = filter_and_paginate_purchases(&parsed, None, Some("über"), 2, None);
++        assert_eq!(matched.total_count, 1);
++        assert_eq!(matched.count, 1);
++        assert_eq!(matched.page, 1);
++        assert_eq!(matched.apps[0].id, 555);
++    }
++
++    #[test]
++    fn exact_owned_id_requires_a_matching_history_record_and_platform() {
++        let app = PurchasedApp {
++            id: 9001,
++            bundle_id: "com.example.delisted".into(),
++            name: "Previously acquired".into(),
++            version: None,
++            artwork_url: None,
++            purchase_date: None,
++            purchase_date_unix: None,
++            platforms: vec![Platform::IPhone],
++        };
++        let other_id = PurchasedApp { id: 19001, ..app.clone() };
++        assert_eq!(
++            select_purchased_id(vec![other_id.clone(), app.clone()], 9001, Platform::IPhone),
++            Some(app.clone())
++        );
++        assert_eq!(select_purchased_id(vec![other_id], 9001, Platform::IPhone), None);
++        assert_eq!(select_purchased_id(vec![app.clone()], 9001, Platform::MacOS), None);
++        let legacy = PurchasedApp { platforms: vec![], ..app.clone() };
++        assert_eq!(select_purchased_id(vec![legacy.clone()], 9001, Platform::IPhone), Some(legacy));
++        let incomplete = PurchasedApp { bundle_id: String::new(), ..app };
++        assert_eq!(select_purchased_id(vec![incomplete], 9001, Platform::IPhone), None);
++    }
++
++    #[tokio::test]
++    async fn end_to_end_daap_session_handles_concurrent_storefronts_signing_and_gzip() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++
++        let server = tokio::spawn(async move {
++            for _ in 0..6 {
++                let (mut stream, _) = listener.accept().await.unwrap();
++                tokio::spawn(async move {
++                    let mut buf = vec![0u8; 8192];
++                    let mut total = 0usize;
++                    loop {
++                        let n = stream.read(&mut buf[total..]).await.unwrap();
++                        if n == 0 {
++                            break;
++                        }
++                        total += n;
++                        if let Some(hdr_end) =
++                            buf[..total].windows(4).position(|w| w == b"\r\n\r\n")
++                        {
++                            let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
++                            let content_len = hdr_str
++                                .lines()
++                                .find_map(|l| {
++                                    let (k, v) = l.split_once(':')?;
++                                    k.trim()
++                                        .eq_ignore_ascii_case("content-length")
++                                        .then(|| v.trim().parse::<usize>().ok())
++                                        .flatten()
++                                })
++                                .unwrap_or(0);
++                            if total >= hdr_end + 4 + content_len {
++                                break;
++                            }
++                        }
++                    }
++
++                    let req_text = String::from_utf8_lossy(&buf[..total]);
++                    let req_lower = req_text.to_ascii_lowercase();
++                    let first_line = req_text.lines().next().unwrap_or("");
++                    let is_mac_sf = req_lower.contains("x-apple-store-front: 143441-1,13");
++                    let has_sig = req_lower
++                        .lines()
++                        .any(|l| l.starts_with("x-apple-actionsignature:"));
++
++                    let (body, gzip_it) = if first_line.contains("/login ") {
++                        assert!(
++                            req_lower.lines().any(|l| l.trim() == "content-length: 0"),
++                            "/login POST must send explicit Content-Length: 0 for Akamai"
++                        );
++                        let sid = if is_mac_sf { 22 } else { 11 };
++                        (dmap_tag(*b"mlog", &dmap_u32(*b"mlid", sid)), false)
++                    } else if first_line.contains("/update ") {
++                        assert!(has_sig, "/update must carry X-Apple-ActionSignature");
++                        (dmap_tag(*b"mupd", &dmap_u32(*b"musr", 77)), false)
++                    } else if first_line.contains("/databases/77/items ") {
++                        assert!(has_sig, "/items must carry X-Apple-ActionSignature");
++                        let item = if is_mac_sf {
++                            make_mlit(
++                                9002,
++                                "com.example.macapp",
++                                "Mac Pro Tool",
++                                "2.1",
++                                67_108_864,
++                                0,
++                                Some(1_710_000_000),
++                            )
++                        } else {
++                            make_mlit(
++                                9001,
++                                "com.example.delisted",
++                                "Delisted Gem",
++                                "1.4",
++                                131_072,
++                                3,
++                                Some(1_705_000_000),
++                            )
++                        };
++                        (dmap_tag(*b"adbs", &dmap_tag(*b"mlcl", &item)), true)
++                    } else {
++                        panic!("unexpected path: {first_line}");
++                    };
++
++                    if gzip_it {
++                        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
++                        enc.write_all(&body).unwrap();
++                        let compressed = enc.finish().unwrap();
++                        let header = format!(
++                            "HTTP/1.1 200 OK\r\nContent-Type: application/x-dmap-tagged\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
++                            compressed.len()
++                        );
++                        stream.write_all(header.as_bytes()).await.unwrap();
++                        stream.write_all(&compressed).await.unwrap();
++                    } else {
++                        let header = format!(
++                            "HTTP/1.1 200 OK\r\nContent-Type: application/x-dmap-tagged\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
++                            body.len()
++                        );
++                        stream.write_all(header.as_bytes()).await.unwrap();
++                        stream.write_all(&body).await.unwrap();
++                    }
++                });
++            }
++        });
++
++        let client = AppleClient::for_tests();
++        let account = Account {
++            email: "user@example.com".into(),
++            password_token: "secret-token".into(),
++            directory_services_id: "123456789".into(),
++            name: "Test User".into(),
++            store_front: "143441-1,29".into(),
++            pod: None,
++            password: None,
++        };
++        let signer = Arc::new(StubSigner {
++            calls: AtomicUsize::new(0),
++        });
++        let base_url = format!("http://{addr}/WebObjects/MZPurchaseDaap.woa/purchase");
++
++        let apps = list_all_purchases_at(&client, &account, &base_url, Some(signer.as_ref()))
++            .await
++            .expect("DAAP purchase history succeeds");
++
++        server.await.unwrap();
++        // 2 storefronts * 2 signed endpoints (/update + /items) = 4 SAP signatures
++        assert_eq!(signer.calls.load(AtomicOrdering::SeqCst), 4);
++        assert_eq!(apps.len(), 2);
++        assert_eq!(apps[0].id, 9002);
++        assert_eq!(apps[0].platforms, vec![Platform::MacOS]);
++        assert_eq!(apps[1].id, 9001);
++        assert_eq!(apps[1].name, "Delisted Gem");
++        assert_eq!(apps[1].platforms, vec![Platform::IPhone, Platform::IPad]);
++    }
++}
+diff --git a/crates/ipatool-core/src/client/mod.rs b/crates/ipatool-core/src/client/mod.rs
+index 30f3340..03cb5c7 100644
+--- a/crates/ipatool-core/src/client/mod.rs
++++ b/crates/ipatool-core/src/client/mod.rs
+@@ -61,8 +61,10 @@ impl AppleClient {
+             .tcp_keepalive(std::time::Duration::from_secs(15))
+             .cookie_provider(cookie_store.clone())
+             .redirect(reqwest::redirect::Policy::custom(|attempt| {
+-                let from_auth = attempt.previous().last().is_some_and(is_auth_endpoint);
+-                if from_auth {
++                let from_account_endpoint = attempt.previous().last().is_some_and(|url| {
++                    is_auth_endpoint(url) || crate::api::purchases::is_purchase_history_endpoint(url)
++                });
++                if from_account_endpoint {
+                     attempt.stop()
+                 } else {
+                     attempt.follow()
+diff --git a/crates/ipatool-core/src/credential.rs b/crates/ipatool-core/src/credential.rs
+index 44681de..48a5521 100644
 --- a/crates/ipatool-core/src/credential.rs
 +++ b/crates/ipatool-core/src/credential.rs
-@@ -20,7 +20,7 @@
+@@ -20,7 +20,7 @@ use crate::error::IpaError;
  use crate::fs_util::data_dir;
  use crate::model::account::Account;
  
@@ -9,7 +1511,7 @@
  const ACCOUNT_KEY: &str = "account";
  const CREDENTIALS_FILE_NAME: &str = "credentials.json";
  const STORE_MODE_ENV: &str = "IPATOOL_CREDENTIAL_STORE";
-@@ -39,6 +39,8 @@
+@@ -39,6 +39,8 @@ pub enum StoreMode {
      Auto,
      /// Only the credentials file.
      File,
@@ -18,7 +1520,7 @@
  }
  
  impl StoreMode {
-@@ -125,7 +127,7 @@
+@@ -125,7 +127,7 @@ fn store_account_with(
          .map_err(|e| IpaError::Other(format!("failed to serialize account: {e}")))?;
  
      let mut native_err = None;
@@ -27,7 +1529,7 @@
          match native.store(&json) {
              Ok(()) => {
                  // A file left by an earlier fallback would otherwise come back
-@@ -135,6 +137,9 @@
+@@ -135,6 +137,9 @@ fn store_account_with(
                  }
                  return Ok(StoreLocation::Native);
              }
@@ -37,7 +1539,7 @@
              Err(err) => {
                  tracing::warn!(
                      "native credential store failed ({err}); using {}",
-@@ -159,13 +164,16 @@
+@@ -159,13 +164,16 @@ fn load_account_with(
      mode: StoreMode,
      file: &Path,
  ) -> Result<Option<Account>, IpaError> {
@@ -56,7 +1558,7 @@
      read_file(file)?.map(|raw| from_json(&raw)).transpose()
  }
  
-@@ -174,6 +182,10 @@
+@@ -174,6 +182,10 @@ fn delete_account_with(
      mode: StoreMode,
      file: &Path,
  ) -> Result<(), IpaError> {
@@ -67,9 +1569,316 @@
      if mode == StoreMode::Auto
          && let Err(err) = native.delete()
      {
+diff --git a/crates/ipatool-core/src/lib.rs b/crates/ipatool-core/src/lib.rs
+index da0e7d0..26e0f15 100644
+--- a/crates/ipatool-core/src/lib.rs
++++ b/crates/ipatool-core/src/lib.rs
+@@ -9,3 +9,4 @@ pub mod ipa;
+ pub mod model;
+ pub mod ota;
+ pub mod sap;
++pub mod signing_assets;
+diff --git a/crates/ipatool-core/src/sap/assets/mod.rs b/crates/ipatool-core/src/sap/assets/mod.rs
+index 7c542e9..bf0db0e 100644
+--- a/crates/ipatool-core/src/sap/assets/mod.rs
++++ b/crates/ipatool-core/src/sap/assets/mod.rs
+@@ -24,8 +24,10 @@ use futures_util::StreamExt;
+ use crate::client::AppleClient;
+ use crate::error::ClientError;
+ use crate::sap::hex_digest;
++use crate::signing_assets::{CacheState, check_files};
+ 
+ const UPDATE_URL: &str = "https://swcdn.apple.com/content/downloads/27/34/041-98128-A_SYPWICN3KH/5dqkl4rqgbsr18yzy61yeie9g3cmjc5hiv/OSXUpd10.9.pkg";
++pub(crate) const CACHE_SUBDIR: &str = "apple-assets";
+ 
+ const PAYLOAD_ENTRY: &str = "Payload";
+ 
+@@ -104,10 +106,14 @@ pub async fn load(client: &AppleClient, cache_dir: &Path) -> Result<Bundle, Clie
+ }
+ 
+ pub async fn download(client: &AppleClient) -> Result<Bundle, ClientError> {
+-    let header = xar::parse_header(&range(client, 0, xar::HEADER_LEN as u64 - 1).await?)?;
++    download_with_http(client.http()).await
++}
++
++pub(crate) async fn download_with_http(http: &reqwest::Client) -> Result<Bundle, ClientError> {
++    let header = xar::parse_header(&range(http, 0, xar::HEADER_LEN as u64 - 1).await?)?;
+ 
+     let toc = xar::inflate_toc(
+-        &range(client, header.size, header.size + header.toc_compressed - 1).await?,
++        &range(http, header.size, header.size + header.toc_compressed - 1).await?,
+     )?;
+ 
+     let payload = xar::find_entry(&toc, PAYLOAD_ENTRY)?;
+@@ -115,8 +121,7 @@ pub async fn download(client: &AppleClient) -> Result<Bundle, ClientError> {
+ 
+     tracing::info!("downloading Apple SAP assets");
+ 
+-    let response = client
+-        .http()
++    let response = http
+         .get(UPDATE_URL)
+         .header(reqwest::header::RANGE, format!("bytes={start}-"))
+         .send()
+@@ -250,9 +255,8 @@ fn feed(
+     }
+ }
+ 
+-async fn range(client: &AppleClient, from: u64, to: u64) -> Result<Vec<u8>, ClientError> {
+-    let response = client
+-        .http()
++async fn range(http: &reqwest::Client, from: u64, to: u64) -> Result<Vec<u8>, ClientError> {
++    let response = http
+         .get(UPDATE_URL)
+         .header(reqwest::header::RANGE, format!("bytes={from}-{to}"))
+         .send()
+@@ -326,6 +330,17 @@ fn cache_path(directory: &Path, name: &str) -> PathBuf {
+     directory.join(name)
+ }
+ 
++pub(crate) fn cache_state(directory: &Path) -> CacheState {
++    check_files(
++        directory,
++        REQUIRED.iter().map(|spec| (spec.name, spec.size, spec.digest)),
++    )
++}
++
++pub(crate) fn installed_size_bytes() -> u64 {
++    REQUIRED.iter().map(|spec| spec.size as u64).sum()
++}
++
+ fn read_cache(directory: &Path) -> Result<Bundle, ClientError> {
+     let mut found = HashMap::new();
+ 
+@@ -351,7 +366,7 @@ fn unique_temp_path(path: &Path) -> PathBuf {
+     PathBuf::from(name)
+ }
+ 
+-fn write_cache(directory: &Path, bundle: &Bundle) -> Result<(), ClientError> {
++pub(crate) fn write_cache(directory: &Path, bundle: &Bundle) -> Result<(), ClientError> {
+     std::fs::create_dir_all(directory)
+         .map_err(|e| ClientError::Sap(format!("create SAP asset cache: {e}")))?;
+ 
+diff --git a/crates/ipatool-core/src/sap/mod.rs b/crates/ipatool-core/src/sap/mod.rs
+index d58892f..ca6c7ad 100644
+--- a/crates/ipatool-core/src/sap/mod.rs
++++ b/crates/ipatool-core/src/sap/mod.rs
+@@ -191,7 +191,7 @@ pub async fn new_default_signer(
+     hardware_id: &[u8],
+ ) -> Result<Signer, ClientError> {
+     let cache_dir = client.cache_dir().to_path_buf();
+-    let bundle = assets::load(client, &cache_dir.join("apple-assets")).await?;
++    let bundle = assets::load(client, &cache_dir.join(assets::CACHE_SUBDIR)).await?;
+     let machine = machine::Machine::open(client, &cache_dir, &bundle).await?;
+ 
+     new_signer(client, Arc::new(machine), config, hardware_id).await
+diff --git a/crates/ipatool-core/src/signing_assets.rs b/crates/ipatool-core/src/signing_assets.rs
+new file mode 100644
+index 0000000..c4ebc20
+--- /dev/null
++++ b/crates/ipatool-core/src/signing_assets.rs
+@@ -0,0 +1,171 @@
++//! Device-local cache maintenance for the pinned SAP and ADI assets.
++//!
++//! Never ship the Apple binaries. Manual repair downloads the same known
++//! assets from Apple's HTTPS origins without a Store account or cookie jar.
++
++use std::fs::File;
++use std::io::{ErrorKind, Read};
++use std::path::Path;
++use std::time::Duration;
++
++use sha2::{Digest, Sha256};
++
++use crate::{adi, error::ClientError, sap};
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum CacheState {
++    Verified,
++    Missing,
++    Invalid,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct SigningAssetStatus {
++    pub sap: CacheState,
++    pub adi: CacheState,
++    pub installed_size_bytes: u64,
++}
++
++/// Read and hash the expected files. Never contacts Apple or creates directories.
++pub fn status(cache_dir: &Path) -> SigningAssetStatus {
++    SigningAssetStatus {
++        sap: sap::assets::cache_state(&cache_dir.join(sap::assets::CACHE_SUBDIR)),
++        adi: adi::assets::cache_state(&cache_dir.join(adi::assets::CACHE_SUBDIR)),
++        installed_size_bytes: sap::assets::installed_size_bytes()
++            + adi::assets::installed_size_bytes(),
++    }
++}
++
++/// Re-downloads the pinned bytes without deleting a previous cache first.
++///
++/// Both bundles are integrity-checked before anything is written. Each file
++/// is installed via the same temporary-file/rename path as first sign-in.
++pub async fn refresh(cache_dir: &Path) -> Result<SigningAssetStatus, ClientError> {
++    let http = reqwest::Client::builder()
++        .https_only(true)
++        .redirect(reqwest::redirect::Policy::none())
++        .connect_timeout(Duration::from_secs(20))
++        .timeout(Duration::from_secs(180))
++        .build()?;
++
++    let sap = sap::assets::download_with_http(&http).await?;
++    // Keep an explicit refresh bounded; if Range is unavailable, do not
++    // unexpectedly fetch the entire Android APK on a phone.
++    let adi = adi::assets::download_with_http(&http, false).await?;
++
++    let cache_dir = cache_dir.to_path_buf();
++    tokio::task::spawn_blocking(move || {
++        sap::assets::write_cache(&cache_dir.join(sap::assets::CACHE_SUBDIR), &sap)?;
++        adi::assets::write_cache(&cache_dir.join(adi::assets::CACHE_SUBDIR), &adi)?;
++        let current = status(&cache_dir);
++        if current.sap != CacheState::Verified || current.adi != CacheState::Verified {
++            return Err(ClientError::UnexpectedResponse(
++                "The downloaded signing components did not pass the on-device cache check".into(),
++            ));
++        }
++        Ok(current)
++    })
++    .await
++    .map_err(|e| ClientError::UnexpectedResponse(format!("signing asset cache task failed: {e}")))?
++}
++
++pub(crate) fn check_files(
++    directory: &Path,
++    expected: impl IntoIterator<Item = (&'static str, usize, &'static str)>,
++) -> CacheState {
++    let mut state = CacheState::Verified;
++    for (name, size, digest) in expected {
++        match check_file(&directory.join(name), size as u64, digest) {
++            CacheState::Verified => {}
++            CacheState::Missing => state = CacheState::Missing,
++            CacheState::Invalid => return CacheState::Invalid,
++        }
++    }
++    state
++}
++
++fn check_file(path: &Path, size: u64, digest: &str) -> CacheState {
++    let metadata = match path.symlink_metadata() {
++        Ok(metadata) => metadata,
++        Err(e) if e.kind() == ErrorKind::NotFound => return CacheState::Missing,
++        Err(_) => return CacheState::Invalid,
++    };
++    if !metadata.is_file() || metadata.len() != size {
++        return CacheState::Invalid;
++    }
++    let Ok(file) = File::open(path) else {
++        return CacheState::Invalid;
++    };
++    let mut bytes = file.take(size.saturating_add(1));
++    let mut buffer = [0; 32 * 1024];
++    let mut hasher = Sha256::new();
++    let mut count = 0u64;
++    loop {
++        match bytes.read(&mut buffer) {
++            Ok(0) => break,
++            Ok(n) => {
++                count += n as u64;
++                hasher.update(&buffer[..n]);
++            }
++            Err(_) => return CacheState::Invalid,
++        }
++    }
++    if count == size && format!("{:x}", hasher.finalize()) == digest {
++        CacheState::Verified
++    } else {
++        CacheState::Invalid
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    struct Scratch(std::path::PathBuf);
++
++    impl Scratch {
++        fn new() -> Self {
++            let mut random = [0u8; 16];
++            getrandom::fill(&mut random).unwrap();
++            let name = format!("ipatool-signing-cache-{:032x}", u128::from_be_bytes(random));
++            let path = std::env::temp_dir().join(name);
++            std::fs::create_dir(&path).unwrap();
++            Self(path)
++        }
++    }
++
++    impl Drop for Scratch {
++        fn drop(&mut self) {
++            let _ = std::fs::remove_dir_all(&self.0);
++        }
++    }
++
++    #[test]
++    fn empty_cache_is_missing_and_check_has_no_side_effects() {
++        let scratch = Scratch::new();
++        let path = scratch.0.join("not-created");
++        let result = status(&path);
++        assert_eq!(result.sap, CacheState::Missing);
++        assert_eq!(result.adi, CacheState::Missing);
++        assert_eq!(result.installed_size_bytes, 41_770_744);
++        assert!(!path.exists());
++    }
++
++    #[test]
++    fn local_check_rejects_wrong_length_and_same_size_wrong_digest() {
++        let scratch = Scratch::new();
++        let file = scratch.0.join("fixture");
++        let spec = [(
++            "fixture",
++            3,
++            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
++        )];
++        assert_eq!(check_files(&scratch.0, spec), CacheState::Missing);
++        std::fs::write(&file, b"abc").unwrap();
++        assert_eq!(check_files(&scratch.0, spec), CacheState::Verified);
++        std::fs::write(&file, b"abd").unwrap();
++        assert_eq!(check_files(&scratch.0, spec), CacheState::Invalid);
++        std::fs::write(&file, b"abcd").unwrap();
++        assert_eq!(check_files(&scratch.0, spec), CacheState::Invalid);
++    }
++}
+diff --git a/crates/ipatool-ffi/src/lib.rs b/crates/ipatool-ffi/src/lib.rs
+index 87ce3b2..48d1401 100644
 --- a/crates/ipatool-ffi/src/lib.rs
 +++ b/crates/ipatool-ffi/src/lib.rs
-@@ -160,6 +160,8 @@
+@@ -24,6 +24,7 @@ use ipatool_core::model::storefront::{STOREFRONTS, country_code_from_store_front
+ use ipatool_core::model::{Account, PackageFormat, Platform};
+ use ipatool_core::ota::{OtaCa, OtaServer, OtaServerConfig};
+ use ipatool_core::sap::{self, ActionSigner};
++use ipatool_core::signing_assets;
+ 
+ pub use error::FfiError;
+ use records::{DownloadRegistry, now_unix};
+@@ -33,6 +34,7 @@ pub use types::{
+     FfiPackageFormat, FfiPlatform, FfiStorefront, FfiVersionEntry, FfiVersionList,
+     FfiVersionMetadata,
+ };
++pub use types::{FfiSigningAssetStatus, FfiSigningCacheState};
+ 
+ uniffi::setup_scaffolding!();
+ 
+@@ -140,6 +142,8 @@ pub struct IpatoolCore {
+     pending_sap: Mutex<Option<PendingSapSession>>,
+     /// Held while re-authenticating, so concurrent requests renew the session only once.
+     reauth_lock: tokio::sync::Mutex<()>,
++    /// Serializes explicit signing asset maintenance with destructive cache clearing.
++    signing_assets_lock: tokio::sync::Mutex<()>,
+     registry: Mutex<DownloadRegistry>,
+     inflight_downloads: InflightDownloads,
+ }
+@@ -160,6 +164,8 @@ impl IpatoolCore {
          // An overridden data dir (tests, previews) keeps its account there, out of the Keychain.
          let credential_mode = if data_dir_override.is_some() {
              StoreMode::File
@@ -78,7 +1887,15 @@
          } else {
              StoreMode::from_env()?
          };
-@@ -290,8 +292,14 @@
+@@ -198,6 +204,7 @@ impl IpatoolCore {
+             account: RwLock::new(stored_account),
+             pending_sap: Mutex::new(None),
+             reauth_lock: tokio::sync::Mutex::new(()),
++            signing_assets_lock: tokio::sync::Mutex::new(()),
+             registry: Mutex::new(registry),
+             inflight_downloads: Mutex::new(HashMap::new()),
+         }))
+@@ -290,8 +297,14 @@ impl IpatoolCore {
              match auth_res {
                  Ok(mut account) => {
                      account.password = Some(password);
@@ -95,7 +1912,7 @@
                      let info = FfiAccountInfo::from(&account);
                      *self.account.write().unwrap() = Some(account);
                      Ok(info)
-@@ -319,17 +327,13 @@
+@@ -319,17 +332,13 @@ impl IpatoolCore {
      /// Signs out of the current Apple ID, clearing Keychain credentials, session cookies,
      /// and any half-finished 2FA sign-in.
      pub fn logout(&self) -> Result<(), FfiError> {
@@ -119,7 +1936,7 @@
          *self.account.write().unwrap() = None;
          let fresh_client = build_apple_client(
              &self.machine,
-@@ -338,7 +342,8 @@
+@@ -338,7 +347,8 @@ impl IpatoolCore {
              &self.data_dir,
          )?;
          *self.client.write().unwrap() = Arc::new(fresh_client);
@@ -129,26 +1946,70 @@
      }
  
      /// Searches the App Store catalog for `platform` (`iphone`, `ipad`, `appletv`, `macos`, `visionos`)
-@@ -384,7 +389,17 @@
+@@ -369,7 +379,8 @@ impl IpatoolCore {
+         .await
+     }
+ 
+-    /// Looks up a single App Store app by bundle identifier for `platform`.
++    /// Looks up one app in the public catalogue. An exact numeric miss can also
++    /// be resolved in the signed-in account's own purchase history.
+     pub async fn lookup_app(
+         self: Arc<Self>,
+         bundle_id: String,
+@@ -384,6 +395,52 @@ impl IpatoolCore {
              let core_platform = Platform::from(platform);
              let cc = normalize_country(&country, self.account_country().as_deref());
              let client = self.client_arc();
--            let app = api::lookup::lookup(&client, trimmed, &cc, core_platform).await?;
-+            let app = if let Ok(id) = trimmed.parse::<i64>()
++            if let Ok(id) = trimmed.parse::<i64>()
 +                && id > 0
 +                && trimmed.bytes().all(|c| c.is_ascii_digit())
 +            {
-+                api::lookup::lookup_by_ids(&client, &[id], &cc, core_platform)
++                let found = api::lookup::lookup_by_ids(&client, &[id], &cc, core_platform)
 +                    .await?
 +                    .into_iter()
-+                    .find(|app| app.id == id)
-+            } else {
-+                api::lookup::lookup(&client, trimmed, &cc, core_platform).await?
-+            };
++                    .find(|app| app.id == id);
++                if let Some(app) = found {
++                    return Ok(Some(FfiApp::from_core(app, core_platform)));
++                }
++
++                // Do not guess missing metadata or try URLs from another source.
++                // Absence from the public catalogue is only a reason to check
++                // Apple's authenticated acquisition history for this same ID.
++                let mut account = self.require_account()?;
++                let mut attempts = 0;
++                let found = loop {
++                    match api::purchases::find_purchased_app_by_id(
++                        &client, &account, id, core_platform,
++                    )
++                    .await
++                    {
++                        Ok(found) => break found,
++                        Err(err) if err.is_token_expired() && attempts + 1 < MAX_COMMERCE_RETRIES => {
++                            attempts += 1;
++                            account = self.refresh_session(&client, &account).await?;
++                        }
++                        Err(err) => return Err(FfiError::from(err)),
++                    }
++                };
++                if !Arc::ptr_eq(&client, &self.client_arc())
++                    || !self.account.read().unwrap().as_ref().is_some_and(|active| {
++                        active.directory_services_id == account.directory_services_id
++                    })
++                {
++                    return Err(FfiError::NotAuthenticated);
++                }
++                return Ok(found.map(|entry| {
++                    let mut app = FfiApp::from_core(entry.to_app(), core_platform);
++                    // Keep private history off disk and do not load remote artwork
++                    // from a history record. The standard placeholder is sufficient.
++                    app.is_in_purchase_history = true;
++                    app
++                }));
++            }
+             let app = api::lookup::lookup(&client, trimmed, &cc, core_platform).await?;
              Ok(app.map(|a| FfiApp::from_core(a, core_platform)))
          })
-         .await
-@@ -402,7 +417,7 @@
+@@ -402,7 +459,7 @@ impl IpatoolCore {
              let mut account = self.require_account()?;
              self.purchase_with_reauth(&client, app_id, core_platform, &mut account)
                  .await?;
@@ -157,7 +2018,7 @@
              Ok(())
          })
          .await
-@@ -452,7 +467,7 @@
+@@ -452,7 +509,7 @@ impl IpatoolCore {
                  message: "Failed to list versions after retries".into(),
              })?;
  
@@ -166,7 +2027,7 @@
              let latest_id = output.latest_external_version_id.clone();
              let mut versions: Vec<FfiVersionEntry> = output
                  .versions
-@@ -625,7 +640,7 @@
+@@ -625,7 +682,7 @@ impl IpatoolCore {
                      }));
                  }
              };
@@ -175,7 +2036,47 @@
  
              let core_pkg_format = item.resolved_package_format(core_platform)?;
              let ext = core_pkg_format.extension();
-@@ -1015,6 +1030,14 @@
+@@ -965,6 +1022,29 @@ impl IpatoolCore {
+         Ok(ca.fingerprint_sha256().to_string())
+     }
+ 
++    /// Checks the existing pinned files offline. Does not sign in or download.
++    pub async fn check_signing_assets(self: Arc<Self>) -> Result<FfiSigningAssetStatus, FfiError> {
++        run_on_tokio(async move {
++            let _guard = self.signing_assets_lock.lock().await;
++            let cache_dir = self.cache_dir.clone();
++            tokio::task::spawn_blocking(move || signing_assets::status(&cache_dir).into())
++                .await
++                .map_err(|error| FfiError::Internal {
++                    message: format!("signing asset cache check failed: {error}"),
++                })
++        })
++        .await
++    }
++
++    /// Re-downloads the pinned signing components from Apple without a login.
++    pub async fn refresh_signing_assets(self: Arc<Self>) -> Result<FfiSigningAssetStatus, FfiError> {
++        run_on_tokio(async move {
++            let _guard = self.signing_assets_lock.lock().await;
++            Ok(signing_assets::refresh(&self.cache_dir).await?.into())
++        })
++        .await
++    }
++
+     /// Returns total disk bytes occupied by what `clear_cache` purges: cached assets
+     /// (`cache_dir`) and `.partial` files of downloads that are not running.
+     pub fn cache_size_bytes(&self) -> u64 {
+@@ -981,6 +1061,9 @@ impl IpatoolCore {
+     /// are not running, returning the number of bytes freed while preserving credentials,
+     /// ADI state, OTA Root CA, and completed downloads.
+     pub fn clear_cache(&self) -> Result<u64, FfiError> {
++        let _guard = self.signing_assets_lock.try_lock().map_err(|_| FfiError::Internal {
++            message: "Wait for the signing components check or download to finish".into(),
++        })?;
+         let before = directory_size(&self.cache_dir);
+         if self.cache_dir.exists() {
+             std::fs::remove_dir_all(&self.cache_dir)?;
+@@ -1015,6 +1098,14 @@ impl IpatoolCore {
              .collect()
      }
  
@@ -190,7 +2091,7 @@
      fn client_arc(&self) -> Arc<AppleClient> {
          Arc::clone(&self.client.read().unwrap())
      }
-@@ -1023,6 +1046,7 @@
+@@ -1023,6 +1114,7 @@ impl IpatoolCore {
          if let Some(acc) = self.account.read().unwrap().clone() {
              return Ok(acc);
          }
@@ -198,7 +2099,7 @@
          if let Some(acc) = credential::load_account_in(&self.data_dir, self.credential_mode)? {
              *self.account.write().unwrap() = Some(acc.clone());
              return Ok(acc);
-@@ -1063,8 +1087,12 @@
+@@ -1063,8 +1155,12 @@ impl IpatoolCore {
          if self.account.read().unwrap().is_none() {
              return Err(FfiError::NotAuthenticated);
          }
@@ -213,7 +2114,7 @@
          *self.account.write().unwrap() = Some(renewed.clone());
          Ok(renewed)
      }
-@@ -1108,7 +1136,7 @@
+@@ -1108,7 +1204,7 @@ impl IpatoolCore {
                      platform,
                  )
                  .await?;
@@ -222,7 +2123,7 @@
                  Ok(item.url)
              },
              |c, acc| async move { self.refresh_session(&c, &acc).await },
-@@ -1160,7 +1188,8 @@
+@@ -1160,7 +1256,8 @@ fn build_apple_client(
      cache_dir: &Path,
      data_dir: &Path,
  ) -> Result<AppleClient, FfiError> {
@@ -232,64 +2133,107 @@
          .map(|c| c.with_adi_state_dir(data_dir.join("adi")))?;
      Ok(client)
  }
---- a/ios/Sources/Views/SearchTabView.swift
-+++ b/ios/Sources/Views/SearchTabView.swift
-@@ -186,7 +186,10 @@
-             var failure: Error?
-             do {
-                 let looksLikeBundleId = trimmed.contains(".") && !trimmed.contains(" ")
--                if looksLikeBundleId,
-+                let exactNumericId = !trimmed.isEmpty &&
-+                    trimmed.utf8.allSatisfy { (48...57).contains($0) } &&
-+                    (Int64(trimmed) ?? 0) > 0
-+                if looksLikeBundleId || exactNumericId,
-                    let exact = try await core.lookupApp(
-                        bundleId: trimmed,
-                        country: country,
-@@ -196,12 +199,17 @@
-                     items.append(exact)
-                 }
+@@ -1236,6 +1333,30 @@ mod tests {
+         dir
+     }
  
--                let searched = try await core.searchApps(
--                    term: trimmed,
--                    country: country,
--                    platform: platform,
--                    limit: 35
--                )
-+                let searched: [FfiApp]
-+                if exactNumericId {
-+                    searched = []
-+                } else {
-+                    searched = try await core.searchApps(
-+                        term: trimmed,
-+                        country: country,
-+                        platform: platform,
-+                        limit: 35
-+                    )
-+                }
-                 for app in searched where !items.contains(where: { $0.id == app.id }) {
-                     items.append(app)
-                 }
---- a/ios/project.yml
-+++ b/ios/project.yml
-@@ -30,7 +30,7 @@
-         CFBundleLocalizations:
-           - en
-           - zh-Hans
--        CFBundleDisplayName: ipatool
-+        CFBundleDisplayName: IPA Finder
-         # The workspace version from Cargo.toml, passed in by scripts/build-ios-ipa.sh.
-         CFBundleShortVersionString: $(MARKETING_VERSION)
-         CFBundleVersion: "1"
-@@ -53,7 +53,7 @@
-       base:
-         MARKETING_VERSION: "0.4.0"
-         DEVELOPMENT_LANGUAGE: en
--        PRODUCT_BUNDLE_IDENTIFIER: rs.ipatool.ios
-+        PRODUCT_BUNDLE_IDENTIFIER: com.personal.ipafinder
-         PRODUCT_NAME: IpatoolIOS
-         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
++    #[tokio::test]
++    async fn unsigned_user_can_check_the_signing_cache_without_network() {
++        let root = temp_test_root("signing-cache-status");
++        let cache_dir = root.join("cache");
++        let core = IpatoolCore::new(
++            Some(root.join("data").to_string_lossy().into_owned()),
++            Some(cache_dir.to_string_lossy().into_owned()),
++        )
++        .unwrap();
++        assert!(core.current_account().is_none());
++        let empty = Arc::clone(&core).check_signing_assets().await.unwrap();
++        assert_eq!(empty.sap, FfiSigningCacheState::Missing);
++        assert_eq!(empty.adi, FfiSigningCacheState::Missing);
++        assert_eq!(empty.installed_size_bytes, 41_770_744);
++        let invalid = cache_dir.join("apple-assets");
++        std::fs::create_dir(&invalid).unwrap();
++        std::fs::write(invalid.join("CommerceKit"), b"invalid").unwrap();
++        let checked = Arc::clone(&core).check_signing_assets().await.unwrap();
++        assert_eq!(checked.sap, FfiSigningCacheState::Invalid);
++        assert_eq!(checked.adi, FfiSigningCacheState::Missing);
++        assert!(!cache_dir.join("adi-assets").exists());
++        let _ = std::fs::remove_dir_all(&root);
++    }
++
+     fn write_sample_ipa(path: &Path, supported_platform: Option<&str>) {
+         let file = std::fs::File::create(path).unwrap();
+         let mut zip = zip::ZipWriter::new(file);
+diff --git a/crates/ipatool-ffi/src/types.rs b/crates/ipatool-ffi/src/types.rs
+index 11d63f8..1958617 100644
+--- a/crates/ipatool-ffi/src/types.rs
++++ b/crates/ipatool-ffi/src/types.rs
+@@ -4,10 +4,47 @@ use ipatool_core::model::app::App;
+ use ipatool_core::model::storefront::country_code_from_store_front;
+ use ipatool_core::model::{Account, PackageFormat, Platform};
+ use ipatool_core::ota::{OtaEvent, OtaServer, OtaSessionInfo};
++use ipatool_core::signing_assets::{CacheState, SigningAssetStatus};
+ use serde::{Deserialize, Serialize};
+ use tokio::sync::Mutex;
+ use tokio_util::sync::CancellationToken;
+ 
++/// Integrity state of one locally cached component bundle.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
++pub enum FfiSigningCacheState {
++    Verified,
++    Missing,
++    Invalid,
++}
++
++impl From<CacheState> for FfiSigningCacheState {
++    fn from(state: CacheState) -> Self {
++        match state {
++            CacheState::Verified => Self::Verified,
++            CacheState::Missing => Self::Missing,
++            CacheState::Invalid => Self::Invalid,
++        }
++    }
++}
++
++/// Status only: no files, credentials, or account data cross the FFI.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
++pub struct FfiSigningAssetStatus {
++    pub sap: FfiSigningCacheState,
++    pub adi: FfiSigningCacheState,
++    pub installed_size_bytes: u64,
++}
++
++impl From<SigningAssetStatus> for FfiSigningAssetStatus {
++    fn from(status: SigningAssetStatus) -> Self {
++        Self {
++            sap: status.sap.into(),
++            adi: status.adi.into(),
++            installed_size_bytes: status.installed_size_bytes,
++        }
++    }
++}
++
+ /// Target Apple App Store software platform exposed across FFI.
+ #[derive(
+     Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, uniffi::Enum,
+@@ -134,6 +171,7 @@ pub struct FfiApp {
+     pub primary_genre: Option<String>,
+     pub average_rating: Option<f64>,
+     pub current_version_release_date: Option<String>,
++    pub is_in_purchase_history: bool,
+     pub platform: FfiPlatform,
+ }
+ 
+@@ -178,6 +216,7 @@ impl FfiApp {
+             primary_genre: str_field(&["primaryGenreName"]),
+             average_rating,
+             current_version_release_date: str_field(&["currentVersionReleaseDate"]),
++            is_in_purchase_history: false,
+             platform: FfiPlatform::from(platform),
+         }
+     }
+diff --git a/ios/Resources/en.lproj/Localizable.strings b/ios/Resources/en.lproj/Localizable.strings
+index af71b9a..f6d576b 100644
 --- a/ios/Resources/en.lproj/Localizable.strings
 +++ b/ios/Resources/en.lproj/Localizable.strings
 @@ -55,7 +55,7 @@
@@ -301,7 +2245,29 @@
  
  "account.environment.section" = "Storage & Local Environment";
  "account.environment.device_guid" = "Persistent Device GUID";
-@@ -80,7 +80,7 @@
+@@ -68,6 +68,21 @@
+ "account.environment.clear_cache_busy_hint" = "Wait for running downloads to finish before clearing cache (clearing also removes paused partial downloads).";
+ "account.cache.cleared_message" = "Cache cleared, freed %@.";
+ 
++"account.assets.section" = "Apple Signing Components";
++"account.assets.sap" = "Store signing (SAP)";
++"account.assets.adi" = "Device signing (ADI)";
++"account.assets.space" = "Space when installed";
++"account.assets.check" = "Check on This Device";
++"account.assets.download" = "Download from Apple";
++"account.assets.refresh" = "Re-download from Apple";
++"account.assets.checking" = "Checking local file integrity…";
++"account.assets.downloading" = "Downloading and verifying components…";
++"account.assets.not_checked" = "Not checked";
++"account.assets.verified" = "Verified";
++"account.assets.missing" = "Not downloaded";
++"account.assets.invalid" = "Verification failed";
++"account.assets.footer" = "Check works offline. Download transfers about 35 MB directly from Apple without signing in. The expected versions and SHA-256 checksums are fixed in this build; no unverified files will be installed.";
++
+ "account.about.section" = "About ipatool iOS";
+ "account.about.version" = "Version";
+ "account.about.engine" = "Execution Engine";
+@@ -80,7 +95,7 @@
  
  /* Search Tab & Storefront Picker */
  "search.nav_title" = "App Store Search";
@@ -310,19 +2276,234 @@
  "search.loading_platform" = "Searching %@ (%@) App Store…";
  "search.platform_selector_accessibility" = "Target Platform";
  "search.failed_title" = "Search Failed";
-@@ -108,7 +108,8 @@
+@@ -108,7 +123,9 @@
  "detail.action.download_latest_version" = "Download Latest IPA (v%@)";
  "detail.action.download_latest_pkg" = "Download Latest PKG";
  "detail.action.download_latest_pkg_version" = "Download Latest PKG (v%@)";
 -"detail.action.claim_free_license" = "Claim Free App License Only";
 +"detail.action.claim_free_license" = "Add to Account (Free)";
++"detail.purchase_history.notice" = "Previously acquired on this Apple Account. Apple decides whether it can still be downloaded.";
 +"detail.action.open_paid_app_store" = "Buy in App Store";
  "detail.export_only_notice" = "%@ packages are saved locally for AirDrop or Files export to your %@ device.";
  "detail.versions.title" = "Version History & Downgrade";
  "detail.versions.load_button" = "Fetch Versions";
+@@ -145,7 +162,20 @@
+ "downloads.completed.section_packages" = "Ready Packages (%@)";
+ "downloads.completed.empty_row" = "No downloaded packages yet";
+ "downloads.empty.title" = "No Downloads Yet";
+-"downloads.empty.subtitle" = "iPhone & iPad IPAs can be installed directly via 127.0.0.1 loopback OTA, while tvOS, macOS (.pkg), and visionOS packages can be exported or AirDropped.";
++"downloads.empty.subtitle" = "Open a signed .ipa from Files, or download a package from Search to export it here.";
++"handoff.title" = "My IPA";
++"handoff.choose" = "Choose an IPA from Files";
++"handoff.reading" = "Reading file…";
++"handoff.share" = "Share IPA / AirDrop";
++"handoff.scope" = "Choose your own signed .ipa. IPA Finder shares the original file. It does not verify the signature, sign the app or install it on the Home Screen.";
++"handoff.device" = "Install on a registered device";
++"handoff.device_help" = "AirDrop the IPA to your Mac. Connect your iPhone and use Device Hub or Apple Configurator. The provisioning profile must include your device.";
++"handoff.guide" = "Apple installation guide";
++"handoff.live_help" = "For a compatible IPA, open LiveContainer, tap + and choose the file. The app runs inside LiveContainer, not as a separate iOS install.";
++"handoff.invalid" = "Choose a complete .ipa archive. The selected file is not an IPA or is incomplete.";
++"handoff.unreadable" = "Could not read the file. Make sure it is available in Files and try again.";
++"handoff.open_store" = "Open in App Store";
++"handoff.store_note" = "The App Store offers its available version, not this local IPA. Delisted apps may not open.";
+ "downloads.row.install_ota" = "Install";
+ "downloads.row.install_disabled" = "Install Unavailable";
+ "downloads.row.export" = "Export";
+diff --git a/ios/Resources/zh-Hans.lproj/Localizable.strings b/ios/Resources/zh-Hans.lproj/Localizable.strings
+index 7e080c4..826e8fc 100644
+--- a/ios/Resources/zh-Hans.lproj/Localizable.strings
++++ b/ios/Resources/zh-Hans.lproj/Localizable.strings
+@@ -55,7 +55,7 @@
+ "account.signin.loading" = "正在通过 Unicorn-TCI 建立 SAP/ADI 签名…";
+ "account.signin.loading_first_time" = "首次登录会下载约 35 MB 苹果签名资产，请稍候…";
+ "account.signin.first_time_notice" = "首次登录会下载约 35 MB 苹果签名资产并缓存在本机，慢网速下请耐心等待，切勿关闭应用。";
+-"account.signin.footer" = "凭据通过 iOS Security.framework 保存在本机 Keychain（AfterFirstUnlockThisDeviceOnly）；若当前安装方式无法使用 Keychain，则改存于本应用沙盒内的私有文件，并受 iOS 数据保护（Data Protection）加密保护。凭据仅用于直连 Apple 官方认证与购买下载接口。首次登录会自动下载并缓存约 35 MB 苹果签名资产。";
++"account.signin.footer" = "Apple 账户密码和会话仅保存在本机钥匙串中；钥匙串不可用时，仅在应用运行期间存于内存。验证码不会保存。首次登录会下载约 35 MB 的 Apple 签名资源。";
+ 
+ "account.environment.section" = "存储与本机环境";
+ "account.environment.device_guid" = "持久化设备 GUID";
+@@ -68,6 +68,21 @@
+ "account.environment.clear_cache_busy_hint" = "请等待正在进行的下载完成后再清理缓存（清理缓存会一并清除已暂停的断点文件）。";
+ "account.cache.cleared_message" = "已清理缓存，释放 %@ 空间。";
+ 
++"account.assets.section" = "Apple 签名组件";
++"account.assets.sap" = "商店签名 (SAP)";
++"account.assets.adi" = "设备签名 (ADI)";
++"account.assets.space" = "安装后所需空间";
++"account.assets.check" = "检查本机组件";
++"account.assets.download" = "从 Apple 下载";
++"account.assets.refresh" = "从 Apple 重新下载";
++"account.assets.checking" = "正在检查本地文件完整性…";
++"account.assets.downloading" = "正在下载并验证组件…";
++"account.assets.not_checked" = "尚未检查";
++"account.assets.verified" = "已验证";
++"account.assets.missing" = "尚未下载";
++"account.assets.invalid" = "验证失败";
++"account.assets.footer" = "检查无需联网。下载将直接从 Apple 获取约 35 MB 的数据，无需登录。此版本固定了组件版本和 SHA-256 校验值，未通过验证的文件不会安装。";
++
+ "account.about.section" = "关于 ipatool iOS";
+ "account.about.version" = "版本";
+ "account.about.engine" = "执行引擎";
+@@ -108,7 +123,9 @@
+ "detail.action.download_latest_version" = "一键下载最新版本 IPA (v%@)";
+ "detail.action.download_latest_pkg" = "一键下载最新版本 PKG";
+ "detail.action.download_latest_pkg_version" = "一键下载最新版本 PKG (v%@)";
+-"detail.action.claim_free_license" = "仅领取免费 App 许可";
++"detail.action.claim_free_license" = "添加到账户（免费）";
++"detail.purchase_history.notice" = "此应用已使用当前 Apple 账户获取。Apple 决定该应用是否仍可下载。";
++"detail.action.open_paid_app_store" = "在 App Store 购买";
+ "detail.export_only_notice" = "%@ 应用包下载后将保存在本机，可通过隔空投送（AirDrop）或「文件」导出到 %@ 设备使用。";
+ "detail.versions.title" = "历史版本与降级";
+ "detail.versions.load_button" = "查询历史版本";
+@@ -145,7 +162,20 @@
+ "downloads.completed.section_packages" = "已就绪安装包 (%@)";
+ "downloads.completed.empty_row" = "暂无已下载的应用包";
+ "downloads.empty.title" = "暂无下载任务";
+-"downloads.empty.subtitle" = "iPhone 与 iPad IPA 可通过本机 127.0.0.1 回环 OTA 直装到桌面；tvOS、macOS (.pkg) 与 visionOS 应用包支持一键 AirDrop 或导出分享。";
++"downloads.empty.subtitle" = "从“文件”中选择已签名的 .ipa，或通过搜索下载应用包后在此导出。";
++"handoff.title" = "我的 IPA";
++"handoff.choose" = "从“文件”中选择 IPA";
++"handoff.reading" = "正在读取文件…";
++"handoff.share" = "分享 IPA / 隔空投送";
++"handoff.scope" = "请选择你自己签名的 .ipa。IPA Finder 仅分享原文件，不验证签名、重新签名或将应用安装到主屏幕。";
++"handoff.device" = "安装到已注册的设备";
++"handoff.device_help" = "通过隔空投送将 IPA 发送到 Mac。连接 iPhone，使用 Device Hub 或 Apple Configurator 安装。描述文件必须包含你的设备。";
++"handoff.guide" = "Apple 安装指南";
++"handoff.live_help" = "如需运行兼容的 IPA，请打开 LiveContainer，轻点 + 并选择文件。应用将在 LiveContainer 内运行，并非独立安装到 iOS。";
++"handoff.invalid" = "请选择完整的 .ipa 压缩包。所选文件不是 IPA 或文件不完整。";
++"handoff.unreadable" = "无法读取文件。请确认文件在“文件”中可用，然后重试。";
++"handoff.open_store" = "在 App Store 中打开";
++"handoff.store_note" = "App Store 提供当前可用的版本，并非此本地 IPA。已下架的应用可能无法打开。";
+ "downloads.row.install_ota" = "本机安装";
+ "downloads.row.install_disabled" = "不支持本机安装";
+ "downloads.row.export" = "导出";
+diff --git a/ios/Sources/Models/AppStoreModel.swift b/ios/Sources/Models/AppStoreModel.swift
+index 40f4ec4..8970e2b 100644
+--- a/ios/Sources/Models/AppStoreModel.swift
++++ b/ios/Sources/Models/AppStoreModel.swift
+@@ -7,6 +7,11 @@ enum RootTab: Hashable {
+     case account
+ }
+ 
++enum SigningAssetOperation: Equatable {
++    case check
++    case download
++}
++
+ struct ActiveDownloadTask: Identifiable {
+     let id: String
+     let appId: Int64
+@@ -67,6 +72,9 @@ final class AppStoreModel: ObservableObject {
+     @Published var activeDownloads: [ActiveDownloadTask] = []
+     @Published var completedDownloads: [FfiDownloadedIpa] = []
+     @Published var cacheBytes: UInt64 = 0
++    @Published private(set) var signingAssetStatus: FfiSigningAssetStatus?
++    @Published private(set) var signingAssetOperation: SigningAssetOperation?
++    @Published private(set) var signingAssetError: String?
+     @Published var otaCaFingerprint: String = ""
+ 
+     @Published var alertMessage: String?
+@@ -97,7 +105,6 @@ final class AppStoreModel: ObservableObject {
+             }
+             self.completedDownloads = (try? initialized.listDownloads()) ?? []
+             self.cacheBytes = initialized.cacheSizeBytes()
+-            self.otaCaFingerprint = (try? initialized.otaCaFingerprint()) ?? ""
+             Self.excludeDownloadsFromBackup()
+         } catch {
+             self.core = nil
+@@ -109,6 +116,32 @@ final class AppStoreModel: ObservableObject {
+         activeDownloads.contains { !$0.isResumable }
+     }
+ 
++    var signingAssetsVerified: Bool {
++        signingAssetStatus?.sap == .verified && signingAssetStatus?.adi == .verified
++    }
++
++    func manageSigningAssets(_ operation: SigningAssetOperation) async {
++        guard let core, signingAssetOperation == nil, !hasRunningDownloads else { return }
++        signingAssetError = nil
++        signingAssetOperation = operation
++        defer {
++            cacheBytes = core.cacheSizeBytes()
++            signingAssetOperation = nil
++        }
++
++        do {
++            switch operation {
++            case .check:
++                signingAssetStatus = try await core.checkSigningAssets()
++            case .download:
++                signingAssetStatus = try await core.refreshSigningAssets()
++            }
++        } catch {
++            signingAssetStatus = try? await core.checkSigningAssets()
++            signingAssetError = Formatters.friendlyError(error)
++        }
++    }
++
+     /// Keeps downloaded packages (large, and downloadable again) out of iCloud and Finder backups.
+     private static func excludeDownloadsFromBackup() {
+         guard var downloads = FileManager.default
+@@ -125,9 +158,6 @@ final class AppStoreModel: ObservableObject {
+         completedDownloads = (try? core.listDownloads()) ?? completedDownloads
+         cacheBytes = core.cacheSizeBytes()
+         account = core.currentAccount()
+-        if otaCaFingerprint.isEmpty {
+-            otaCaFingerprint = (try? core.otaCaFingerprint()) ?? ""
+-        }
+     }
+ 
+     func signIn(email: String, password: String, authCode: String?) async throws {
+@@ -144,22 +174,25 @@ final class AppStoreModel: ObservableObject {
+ 
+     func signOut() {
+         guard let core else { return }
+-        do {
+-            try core.logout()
++        defer {
+             account = nil
+-            // Running downloads use the ended session: stop them, keeping their data for Resume.
+             for task in activeDownloads where !task.isResumable {
+                 pauseActiveDownload(id: task.id)
+             }
++        }
++        do {
++            try core.logout()
+         } catch {
+             alertMessage = Formatters.friendlyError(error)
+         }
+     }
+ 
+     func clearAssetCache() {
+-        guard let core else { return }
++        guard let core, signingAssetOperation == nil else { return }
+         do {
+             let freed = try core.clearCache()
++            signingAssetStatus = nil
++            signingAssetError = nil
+             // Idle `.partial` files of paused/failed tasks were removed; reset their displayed progress.
+             for idx in activeDownloads.indices where activeDownloads[idx].isResumable {
+                 activeDownloads[idx].receivedBytes = 0
+@@ -208,7 +241,7 @@ final class AppStoreModel: ObservableObject {
+             versionLabel: displayVer,
+             artworkUrl: app.artworkUrl,
+             platform: platform,
+-            autoPurchase: app.price <= 0,
++            autoPurchase: !app.isInPurchaseHistory && app.price <= 0,
+             cancelToken: token,
+             stageText: L10n.tr("download.stage.initializing"),
+             receivedBytes: 0,
+diff --git a/ios/Sources/Views/AccountTabView.swift b/ios/Sources/Views/AccountTabView.swift
+index 45004d1..232dbf4 100644
 --- a/ios/Sources/Views/AccountTabView.swift
 +++ b/ios/Sources/Views/AccountTabView.swift
-@@ -29,7 +29,11 @@
+@@ -24,12 +24,17 @@ struct AccountTabView: View {
+                     signInFormSection
+                 }
+ 
++                SigningAssetsSection(loginInProgress: isSigningIn || showTwoFactorSheet)
+                 storageAndSecuritySection
+                 aboutSection
              }
              .listStyle(.insetGrouped)
              .navigationTitle(L10n.tr("account.nav_title"))
@@ -335,49 +2516,173 @@
                  TwoFactorSheetView(
                      email: email,
                      code: $twoFactorCode,
---- a/ios/Sources/Models/AppStoreModel.swift
-+++ b/ios/Sources/Models/AppStoreModel.swift
-@@ -97,7 +97,6 @@
+@@ -96,11 +101,11 @@ struct AccountTabView: View {
+                 .textContentType(.username)
+                 .autocapitalization(.none)
+                 .disableAutocorrection(true)
+-                .disabled(isSigningIn)
++                .disabled(isSigningIn || store.signingAssetOperation != nil)
+ 
+             SecureField(L10n.tr("account.signin.password_placeholder"), text: $password)
+                 .textContentType(.password)
+-                .disabled(isSigningIn)
++                .disabled(isSigningIn || store.signingAssetOperation != nil)
+ 
+             if let err = loginError {
+                 Text(err)
+@@ -129,7 +134,10 @@ struct AccountTabView: View {
+                 }
+                 .frame(maxWidth: .infinity)
              }
-             self.completedDownloads = (try? initialized.listDownloads()) ?? []
-             self.cacheBytes = initialized.cacheSizeBytes()
--            self.otaCaFingerprint = (try? initialized.otaCaFingerprint()) ?? ""
-             Self.excludeDownloadsFromBackup()
-         } catch {
-             self.core = nil
-@@ -125,9 +124,6 @@
-         completedDownloads = (try? core.listDownloads()) ?? completedDownloads
-         cacheBytes = core.cacheSizeBytes()
-         account = core.currentAccount()
--        if otaCaFingerprint.isEmpty {
--            otaCaFingerprint = (try? core.otaCaFingerprint()) ?? ""
--        }
-     }
+-            .disabled(isSigningIn || email.trimmingCharacters(in: .whitespaces).isEmpty || password.isEmpty)
++            .disabled(
++                isSigningIn || store.signingAssetOperation != nil ||
++                    email.trimmingCharacters(in: .whitespaces).isEmpty || password.isEmpty
++            )
  
-     func signIn(email: String, password: String, authCode: String?) async throws {
-@@ -144,13 +140,14 @@
+             if isSigningIn && isFirstTimeCacheDownload {
+                 HStack(alignment: .top, spacing: 8) {
+@@ -185,7 +193,8 @@ struct AccountTabView: View {
+             } label: {
+                 Label(L10n.tr("account.environment.clear_cache_button"), systemImage: "trash.slash")
+             }
+-            .disabled(store.hasRunningDownloads)
++            .disabled(store.hasRunningDownloads || isSigningIn || showTwoFactorSheet ||
++                store.signingAssetOperation != nil)
  
-     func signOut() {
-         guard let core else { return }
-+        defer {
-+            account = nil
-+            for task in activeDownloads where !task.isResumable {
-+                pauseActiveDownload(id: task.id)
+             if store.hasRunningDownloads {
+                 Text(L10n.tr("account.environment.clear_cache_busy_hint"))
+@@ -220,7 +229,7 @@ struct AccountTabView: View {
+ 
+     private func startInitialLogin() {
+         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+-        guard !trimmedEmail.isEmpty, !password.isEmpty else { return }
++        guard !trimmedEmail.isEmpty, !password.isEmpty, store.signingAssetOperation == nil else { return }
+ 
+         isFirstTimeCacheDownload = (store.cacheBytes == 0)
+         isSigningIn = true
+diff --git a/ios/Sources/Views/AppDetailView.swift b/ios/Sources/Views/AppDetailView.swift
+index f4b322b..c4e6e01 100644
+--- a/ios/Sources/Views/AppDetailView.swift
++++ b/ios/Sources/Views/AppDetailView.swift
+@@ -154,9 +154,24 @@ struct AppDetailView: View {
+                 }
+             }
+ 
+-            // Free or unknown price (negative): purchase always sends price "0", so Apple safely
+-            // rejects paid apps without charging while still letting free apps be claimed.
+-            if app.price <= 0 {
++            // Paid purchases always use Apple's own confirmation screen.
++            if app.price > 0, app.id > 0,
++               let storeURL = URL(string: "https://apps.apple.com/app/id\(app.id)") {
++                Link(destination: storeURL) {
++                    Label(L10n.tr("detail.action.open_paid_app_store"), systemImage: "cart")
++                        .frame(maxWidth: .infinity)
++                }
++                .buttonStyle(.bordered)
 +            }
-+        }
-         do {
-             try core.logout()
--            account = nil
--            // Running downloads use the ended session: stop them, keeping their data for Resume.
--            for task in activeDownloads where !task.isResumable {
--                pauseActiveDownload(id: task.id)
--            }
-         } catch {
-             alertMessage = Formatters.friendlyError(error)
-         }
++
++            if app.isInPurchaseHistory {
++                Label(L10n.tr("detail.purchase_history.notice"), systemImage: "checkmark.seal")
++                    .font(.footnote)
++                    .foregroundColor(.secondary)
++            }
++
++            // Entries from purchase history may be re-downloaded, not newly acquired.
++            if !app.isInPurchaseHistory && app.price <= 0 {
+                 Button {
+                     claimFreeLicense()
+                 } label: {
+@@ -350,7 +365,7 @@ struct AppDetailView: View {
+                 let out = try await core.listVersions(
+                     appId: app.id,
+                     platform: app.platform,
+-                    autoPurchase: app.price <= 0
++                    autoPurchase: !app.isInPurchaseHistory && app.price <= 0
+                 )
+                 versionList = out
+                 isLoadingVersions = false
+diff --git a/ios/Sources/Views/DownloadsTabView.swift b/ios/Sources/Views/DownloadsTabView.swift
+index fd57df1..9021295 100644
 --- a/ios/Sources/Views/DownloadsTabView.swift
 +++ b/ios/Sources/Views/DownloadsTabView.swift
-@@ -394,53 +394,14 @@
+@@ -47,13 +47,6 @@ struct DownloadsTabView: View {
+                                 ForEach(store.completedDownloads, id: \.id) { item in
+                                     CompletedIpaRow(
+                                         item: item,
+-                                        isTrollStoreAvailable: otaManager.isTrollStoreAvailable,
+-                                        onInstallOta: {
+-                                            otaManager.startLoopbackOtaInstall(ipa: item, core: store.core)
+-                                        },
+-                                        onInstallTrollStore: {
+-                                            otaManager.installViaTrollStore(ipa: item, core: store.core)
+-                                        },
+                                         onShare: {
+                                             shareItem = ShareItem(url: URL(fileURLWithPath: item.filePath))
+                                         }
+@@ -78,6 +71,17 @@ struct DownloadsTabView: View {
+             }
+             .navigationTitle(L10n.tr("downloads.nav_title"))
+             .toolbar {
++                ToolbarItem(placement: .navigationBarLeading) {
++                    NavigationLink {
++                        SignedIPAHandoffView()
++                    } label: {
++                        HStack(spacing: 4) {
++                            Image(systemName: "folder")
++                            Text("IPA")
++                        }
++                    }
++                    .accessibilityLabel(L10n.tr("handoff.title"))
++                }
+                 ToolbarItem(placement: .navigationBarTrailing) {
+                     Button {
+                         store.refreshDownloadsAndCache()
+@@ -106,6 +110,12 @@ struct DownloadsTabView: View {
+                 .foregroundColor(.secondary)
+                 .multilineTextAlignment(.center)
+                 .padding(.horizontal, 32)
++            NavigationLink {
++                SignedIPAHandoffView()
++            } label: {
++                Label(L10n.tr("handoff.title"), systemImage: "folder")
++            }
++            .buttonStyle(.borderedProminent)
+         }
+         .frame(maxWidth: .infinity, maxHeight: .infinity)
+     }
+@@ -325,12 +335,9 @@ private struct OtaSessionStatusCard: View {
+ 
+ private struct CompletedIpaRow: View {
+     let item: FfiDownloadedIpa
+-    let isTrollStoreAvailable: Bool
+-    let onInstallOta: () -> Void
+-    let onInstallTrollStore: () -> Void
+     let onShare: () -> Void
+ 
+-    private var canInstallLocally: Bool {
++    private var isIOSPackage: Bool {
+         item.supportsLocalIosInstall && item.packageFormat == .ipa
+     }
+ 
+@@ -388,59 +395,30 @@ private struct CompletedIpaRow: View {
+                 }
+             }
+ 
+-            if !canInstallLocally {
++            if isIOSPackage, item.appId > 0,
++               let product = URL(string: "https://apps.apple.com/app/id\(item.appId)") {
++                Link(destination: product) {
++                    Label(L10n.tr("handoff.open_store"), systemImage: "arrow.up.right.square")
++                        .frame(maxWidth: .infinity)
++                }
++                .buttonStyle(.bordered)
++                Text(L10n.tr("handoff.store_note"))
++                    .font(.caption2)
++                    .foregroundColor(.secondary)
++            } else if !isIOSPackage {
+                 Text(nonIosExportHint)
+                     .font(.caption2)
                      .foregroundColor(.secondary)
              }
  
@@ -427,55 +2732,350 @@
 -                    }
 -                    .buttonStyle(.borderedProminent)
 -                }
--            }
 +            Button {
 +                onShare()
 +            } label: {
 +                Label(L10n.tr("downloads.row.export_share"), systemImage: "square.and.arrow.up")
 +                    .font(.caption.weight(.semibold))
 +                    .frame(maxWidth: .infinity)
-+            }
+             }
 +            .buttonStyle(.borderedProminent)
          }
          .padding(.vertical, 4)
      }
---- a/ios/Resources/zh-Hans.lproj/Localizable.strings
-+++ b/ios/Resources/zh-Hans.lproj/Localizable.strings
-@@ -55,7 +55,7 @@
- "account.signin.loading" = "正在通过 Unicorn-TCI 建立 SAP/ADI 签名…";
- "account.signin.loading_first_time" = "首次登录会下载约 35 MB 苹果签名资产，请稍候…";
- "account.signin.first_time_notice" = "首次登录会下载约 35 MB 苹果签名资产并缓存在本机，慢网速下请耐心等待，切勿关闭应用。";
--"account.signin.footer" = "凭据通过 iOS Security.framework 保存在本机 Keychain（AfterFirstUnlockThisDeviceOnly）；若当前安装方式无法使用 Keychain，则改存于本应用沙盒内的私有文件，并受 iOS 数据保护（Data Protection）加密保护。凭据仅用于直连 Apple 官方认证与购买下载接口。首次登录会自动下载并缓存约 35 MB 苹果签名资产。";
-+"account.signin.footer" = "Apple 账户密码和会话仅保存在本机钥匙串中；钥匙串不可用时，仅在应用运行期间存于内存。验证码不会保存。首次登录会下载约 35 MB 的 Apple 签名资源。";
- 
- "account.environment.section" = "存储与本机环境";
- "account.environment.device_guid" = "持久化设备 GUID";
-@@ -108,7 +108,8 @@
- "detail.action.download_latest_version" = "一键下载最新版本 IPA (v%@)";
- "detail.action.download_latest_pkg" = "一键下载最新版本 PKG";
- "detail.action.download_latest_pkg_version" = "一键下载最新版本 PKG (v%@)";
--"detail.action.claim_free_license" = "仅领取免费 App 许可";
-+"detail.action.claim_free_license" = "添加到账户（免费）";
-+"detail.action.open_paid_app_store" = "在 App Store 购买";
- "detail.export_only_notice" = "%@ 应用包下载后将保存在本机，可通过隔空投送（AirDrop）或「文件」导出到 %@ 设备使用。";
- "detail.versions.title" = "历史版本与降级";
- "detail.versions.load_button" = "查询历史版本";
---- a/ios/Sources/Views/AppDetailView.swift
-+++ b/ios/Sources/Views/AppDetailView.swift
-@@ -154,6 +154,16 @@
-                 }
+diff --git a/ios/Sources/Views/SearchTabView.swift b/ios/Sources/Views/SearchTabView.swift
+index 012b07c..e190d4f 100644
+--- a/ios/Sources/Views/SearchTabView.swift
++++ b/ios/Sources/Views/SearchTabView.swift
+@@ -103,6 +103,11 @@ struct SearchTabView: View {
              }
+         }
+         .navigationViewStyle(.stack)
++        .onChange(of: store.account?.directoryServicesId) { _ in
++            searchTask?.cancel()
++            isSearching = false
++            results.removeAll { $0.isInPurchaseHistory }
++        }
+     }
  
-+            // Paid purchases always use Apple's own confirmation screen.
-+            if app.price > 0, app.id > 0,
-+               let storeURL = URL(string: "https://apps.apple.com/app/id\(app.id)") {
-+                Link(destination: storeURL) {
-+                    Label(L10n.tr("detail.action.open_paid_app_store"), systemImage: "cart")
-+                        .frame(maxWidth: .infinity)
+     private var platformSelectorBar: some View {
+@@ -186,7 +191,10 @@ struct SearchTabView: View {
+             var failure: Error?
+             do {
+                 let looksLikeBundleId = trimmed.contains(".") && !trimmed.contains(" ")
+-                if looksLikeBundleId,
++                let exactNumericId = !trimmed.isEmpty &&
++                    trimmed.utf8.allSatisfy { (48...57).contains($0) } &&
++                    (Int64(trimmed) ?? 0) > 0
++                if looksLikeBundleId || exactNumericId,
+                    let exact = try await core.lookupApp(
+                        bundleId: trimmed,
+                        country: country,
+@@ -196,12 +204,17 @@ struct SearchTabView: View {
+                     items.append(exact)
+                 }
+ 
+-                let searched = try await core.searchApps(
+-                    term: trimmed,
+-                    country: country,
+-                    platform: platform,
+-                    limit: 35
+-                )
++                let searched: [FfiApp]
++                if exactNumericId {
++                    searched = []
++                } else {
++                    searched = try await core.searchApps(
++                        term: trimmed,
++                        country: country,
++                        platform: platform,
++                        limit: 35
++                    )
 +                }
-+                .buttonStyle(.bordered)
+                 for app in searched where !items.contains(where: { $0.id == app.id }) {
+                     items.append(app)
+                 }
+diff --git a/ios/Sources/Views/SignedIPAHandoffView.swift b/ios/Sources/Views/SignedIPAHandoffView.swift
+new file mode 100644
+index 0000000..75dbc51
+--- /dev/null
++++ b/ios/Sources/Views/SignedIPAHandoffView.swift
+@@ -0,0 +1,169 @@
++import Foundation
++import SwiftUI
++import UniformTypeIdentifiers
++
++/// Give a user-selected file to an app the user chooses. This does not sign it,
++/// install a profile, upload the archive, or claim a successful installation.
++struct SignedIPAHandoffView: View {
++    @State private var choosing = false
++    @State private var reading = false
++    @State private var sharing = false
++    @State private var package: SelectedIPA?
++    @State private var failure: String?
++
++    var body: some View {
++        List {
++            Section {
++                Button {
++                    choosing = true
++                } label: {
++                    Label(L10n.tr("handoff.choose"), systemImage: "folder")
++                }
++                .disabled(reading)
++
++                if reading {
++                    ProgressView(L10n.tr("handoff.reading"))
++                } else if let package = package {
++                    VStack(alignment: .leading, spacing: 5) {
++                        Text(verbatim: package.url.lastPathComponent)
++                            .font(.headline)
++                            .lineLimit(2)
++                            .truncationMode(.middle)
++                        Text(Formatters.bytes(package.size))
++                            .font(.subheadline)
++                            .foregroundColor(.secondary)
++                    }
++                    Button {
++                        sharing = true
++                    } label: {
++                        Label(L10n.tr("handoff.share"), systemImage: "square.and.arrow.up")
++                            .frame(maxWidth: .infinity)
++                    }
++                    .buttonStyle(.borderedProminent)
++                }
++                if let failure = failure {
++                    Text(failure).foregroundColor(.red)
++                }
++            } footer: {
++                Text(L10n.tr("handoff.scope"))
 +            }
 +
-             // Free or unknown price (negative): purchase always sends price "0", so Apple safely
-             // rejects paid apps without charging while still letting free apps be claimed.
-             if app.price <= 0 {
++            Section(L10n.tr("handoff.device")) {
++                Text(L10n.tr("handoff.device_help"))
++                if let guide = URL(string: "https://developer.apple.com/documentation/xcode/distributing-apps-to-your-development-devices") {
++                    Link(destination: guide) {
++                        Label(L10n.tr("handoff.guide"), systemImage: "arrow.up.right.square")
++                    }
++                }
++            }
++
++            Section("LiveContainer") {
++                Text(L10n.tr("handoff.live_help"))
++            }
++        }
++        .listStyle(.insetGrouped)
++        .navigationTitle(L10n.tr("handoff.title"))
++        .navigationBarTitleDisplayMode(.inline)
++        // Some Files providers report generic data for .ipa. Check the URL,
++        // extension and ZIP boundaries ourselves instead of rejecting those files.
++        .fileImporter(isPresented: $choosing, allowedContentTypes: [.data]) { result in
++            switch result {
++            case .success(let url):
++                select(url)
++            case .failure(let error):
++                if (error as NSError).code != NSUserCancelledError {
++                    failure = L10n.tr("handoff.unreadable")
++                }
++            }
++        }
++        .sheet(isPresented: $sharing) {
++            if let package = package {
++                ActivityShareSheet(items: [package.url])
++            }
++        }
++    }
++
++    private func select(_ url: URL) {
++        reading = true
++        failure = nil
++        package = nil
++        Task { @MainActor in
++            defer { reading = false }
++            do {
++                package = try await Task.detached(priority: .userInitiated) {
++                    try SelectedIPA.open(url)
++                }.value
++            } catch SelectedIPA.Problem.invalidArchive {
++                failure = L10n.tr("handoff.invalid")
++            } catch {
++                failure = L10n.tr("handoff.unreadable")
++            }
++        }
++    }
++}
++
++/// Keep access to the original Files URL until the share sheet and its parent
++/// no longer need it. Never read a multi-gigabyte IPA into memory or make a copy.
++private final class SelectedIPA: Sendable {
++    enum Problem: Error { case unreadable, invalidArchive }
++
++    let url: URL
++    let size: UInt64
++    private let scoped: Bool
++
++    private init(url: URL, size: UInt64, scoped: Bool) {
++        self.url = url
++        self.size = size
++        self.scoped = scoped
++    }
++
++    deinit {
++        if scoped { url.stopAccessingSecurityScopedResource() }
++    }
++
++    static func open(_ url: URL) throws -> SelectedIPA {
++        guard url.isFileURL, url.pathExtension.lowercased() == "ipa" else {
++            throw Problem.invalidArchive
++        }
++        let scoped = url.startAccessingSecurityScopedResource()
++        do {
++            // File providers may need time to retrieve the user's selected file.
++            var result: Result<UInt64, Error> = .failure(Problem.unreadable)
++            var coordinationError: NSError?
++            NSFileCoordinator(filePresenter: nil).coordinate(
++                readingItemAt: url, options: [], error: &coordinationError
++            ) { coordinatedURL in
++                result = Result { try archiveSize(at: coordinatedURL) }
++            }
++            if let error = coordinationError { throw error }
++            return SelectedIPA(url: url, size: try result.get(), scoped: scoped)
++        } catch {
++            if scoped { url.stopAccessingSecurityScopedResource() }
++            throw error
++        }
++    }
++
++    // Reject obvious non-archives and partial downloads. This is intentionally
++    // not presented as checking the signing identity, provisioning or app code.
++    private static func archiveSize(at url: URL) throws -> UInt64 {
++        let attributes = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
++        guard attributes.isRegularFile == true, attributes.isSymbolicLink != true else {
++            throw Problem.invalidArchive
++        }
++        let file = try FileHandle(forReadingFrom: url)
++        defer { try? file.close() }
++        guard try file.read(upToCount: 4) == Data([0x50, 0x4b, 0x03, 0x04]) else {
++            throw Problem.invalidArchive
++        }
++        let size = try file.seekToEnd()
++        // ZIP end-of-central-directory record (22 bytes) plus max comment.
++        let count = min(size, 65_557)
++        try file.seek(toOffset: size - count)
++        guard let tail = try file.read(upToCount: Int(count)),
++              let end = tail.range(of: Data([0x50, 0x4b, 0x05, 0x06]), options: .backwards),
++              tail.endIndex - end.lowerBound >= 22 else {
++            throw Problem.invalidArchive
++        }
++        return size
++    }
++}
+diff --git a/ios/Sources/Views/SigningAssetsSection.swift b/ios/Sources/Views/SigningAssetsSection.swift
+new file mode 100644
+index 0000000..4caa90d
+--- /dev/null
++++ b/ios/Sources/Views/SigningAssetsSection.swift
+@@ -0,0 +1,81 @@
++import SwiftUI
++
++struct SigningAssetsSection: View {
++    @EnvironmentObject private var store: AppStoreModel
++    let loginInProgress: Bool
++
++    private var busy: Bool {
++        loginInProgress || store.hasRunningDownloads || store.signingAssetOperation != nil
++    }
++
++    var body: some View {
++        Section {
++            statusRow(L10n.tr("account.assets.sap"), state: store.signingAssetStatus?.sap)
++            statusRow(L10n.tr("account.assets.adi"), state: store.signingAssetStatus?.adi)
++
++            if let status = store.signingAssetStatus {
++                HStack {
++                    Text(L10n.tr("account.assets.space"))
++                    Spacer()
++                    Text(Formatters.bytes(status.installedSizeBytes))
++                        .foregroundColor(.secondary)
++                        .monospacedDigit()
++                }
++            }
++
++            if let operation = store.signingAssetOperation {
++                HStack {
++                    ProgressView()
++                    Text(L10n.tr(
++                        operation == .check ? "account.assets.checking" : "account.assets.downloading"
++                    ))
++                }
++                .accessibilityElement(children: .combine)
++            }
++
++            Button {
++                Task { await store.manageSigningAssets(.check) }
++            } label: {
++                Label(L10n.tr("account.assets.check"), systemImage: "checkmark.shield")
++            }
++            .disabled(busy || store.core == nil)
++
++            Button {
++                Task { await store.manageSigningAssets(.download) }
++            } label: {
++                Label(
++                    L10n.tr(store.signingAssetsVerified ? "account.assets.refresh" : "account.assets.download"),
++                    systemImage: "arrow.down.circle"
++                )
++            }
++            .disabled(busy || store.core == nil)
++
++            if let error = store.signingAssetError {
++                Text(error)
++                    .font(.footnote)
++                    .foregroundColor(.red)
++            }
++        } header: {
++            Text(L10n.tr("account.assets.section"))
++        } footer: {
++            Text(L10n.tr("account.assets.footer"))
++        }
++    }
++
++    private func statusRow(_ title: String, state: FfiSigningCacheState?) -> some View {
++        let value: String
++        switch state {
++        case .verified: value = L10n.tr("account.assets.verified")
++        case .missing: value = L10n.tr("account.assets.missing")
++        case .invalid: value = L10n.tr("account.assets.invalid")
++        case nil: value = L10n.tr("account.assets.not_checked")
++        }
++        return HStack {
++            Text(title)
++            Spacer()
++            Text(value)
++                .foregroundColor(state == .invalid ? .red : .secondary)
++                .multilineTextAlignment(.trailing)
++        }
++    }
++}
+diff --git a/ios/project.yml b/ios/project.yml
+index 2ce81a9..05dce37 100644
+--- a/ios/project.yml
++++ b/ios/project.yml
+@@ -30,7 +30,7 @@ targets:
+         CFBundleLocalizations:
+           - en
+           - zh-Hans
+-        CFBundleDisplayName: ipatool
++        CFBundleDisplayName: IPA Finder
+         # The workspace version from Cargo.toml, passed in by scripts/build-ios-ipa.sh.
+         CFBundleShortVersionString: $(MARKETING_VERSION)
+         CFBundleVersion: "1"
+@@ -53,7 +53,7 @@ targets:
+       base:
+         MARKETING_VERSION: "0.4.0"
+         DEVELOPMENT_LANGUAGE: en
+-        PRODUCT_BUNDLE_IDENTIFIER: rs.ipatool.ios
++        PRODUCT_BUNDLE_IDENTIFIER: com.personal.ipafinder
+         PRODUCT_NAME: IpatoolIOS
+         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
