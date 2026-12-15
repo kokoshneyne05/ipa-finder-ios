@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
     paths: ['ipa-finder.patch', '.github/workflows/build-ios.yml']
+concurrency:
+  group: ipa-finder-ios
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:

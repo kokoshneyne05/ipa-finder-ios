@@ -18,14 +18,7 @@
  }
  
  impl StoreMode {
-@@ -121,11 +123,13 @@
-     file: &Path,
-     account: &Account,
- ) -> Result<StoreLocation, IpaError> {
--    let json = serde_json::to_string(account)
-+    let mut redacted = account.clone();
-+    if mode == StoreMode::NativeOnly { redacted.password = None; }
-+    let json = serde_json::to_string(&redacted)
+@@ -125,7 +127,7 @@
          .map_err(|e| IpaError::Other(format!("failed to serialize account: {e}")))?;
  
      let mut native_err = None;
@@ -34,7 +27,7 @@
          match native.store(&json) {
              Ok(()) => {
                  // A file left by an earlier fallback would otherwise come back
-@@ -135,6 +139,9 @@
+@@ -135,6 +137,9 @@
                  }
                  return Ok(StoreLocation::Native);
              }
@@ -44,7 +37,7 @@
              Err(err) => {
                  tracing::warn!(
                      "native credential store failed ({err}); using {}",
-@@ -159,13 +166,18 @@
+@@ -159,13 +164,16 @@
      mode: StoreMode,
      file: &Path,
  ) -> Result<Option<Account>, IpaError> {
@@ -53,9 +46,7 @@
          match native.load() {
 -            Ok(Some(raw)) => return from_json(&raw).map(Some),
 +            Ok(Some(raw)) => {
-+                let mut account = from_json(&raw)?;
-+                if mode == StoreMode::NativeOnly { account.password = None; }
-+                return Ok(Some(account));
++                return from_json(&raw).map(Some);
 +            }
              Ok(None) => {}
              Err(err) => tracing::debug!("native credential store failed ({err})"),
@@ -65,7 +56,7 @@
      read_file(file)?.map(|raw| from_json(&raw)).transpose()
  }
  
-@@ -174,6 +186,10 @@
+@@ -174,6 +182,10 @@
      mode: StoreMode,
      file: &Path,
  ) -> Result<(), IpaError> {
@@ -87,27 +78,24 @@
          } else {
              StoreMode::from_env()?
          };
-@@ -289,9 +291,16 @@
- 
+@@ -290,8 +292,14 @@
              match auth_res {
                  Ok(mut account) => {
--                    account.password = Some(password);
+                     account.password = Some(password);
 -                    credential::store_account_in(&self.data_dir, self.credential_mode, &account)?;
 -                    let _ = client.save_cookies(&self.cookie_path);
 +                    if cfg!(target_os = "ios") {
-+                        // Never persist the password. If this container has no working
-+                        // Keychain, keep the already authenticated session in memory only.
-+                        account.password = None;
++                        // The owner opted in to device Keychain only. If this container cannot
++                        // use Keychain, keep the authenticated session in memory.
 +                        let _ = credential::store_account_in(&self.data_dir, self.credential_mode, &account);
 +                    } else {
-+                        account.password = Some(password);
 +                        credential::store_account_in(&self.data_dir, self.credential_mode, &account)?;
 +                        self.persist_cookies(&client);
 +                    }
                      let info = FfiAccountInfo::from(&account);
                      *self.account.write().unwrap() = Some(account);
                      Ok(info)
-@@ -319,17 +328,13 @@
+@@ -319,17 +327,13 @@
      /// Signs out of the current Apple ID, clearing Keychain credentials, session cookies,
      /// and any half-finished 2FA sign-in.
      pub fn logout(&self) -> Result<(), FfiError> {
@@ -131,7 +119,7 @@
          *self.account.write().unwrap() = None;
          let fresh_client = build_apple_client(
              &self.machine,
-@@ -338,7 +343,8 @@
+@@ -338,7 +342,8 @@
              &self.data_dir,
          )?;
          *self.client.write().unwrap() = Arc::new(fresh_client);
@@ -141,7 +129,7 @@
      }
  
      /// Searches the App Store catalog for `platform` (`iphone`, `ipad`, `appletv`, `macos`, `visionos`)
-@@ -384,7 +390,17 @@
+@@ -384,7 +389,17 @@
              let core_platform = Platform::from(platform);
              let cc = normalize_country(&country, self.account_country().as_deref());
              let client = self.client_arc();
@@ -160,7 +148,7 @@
              Ok(app.map(|a| FfiApp::from_core(a, core_platform)))
          })
          .await
-@@ -402,7 +418,7 @@
+@@ -402,7 +417,7 @@
              let mut account = self.require_account()?;
              self.purchase_with_reauth(&client, app_id, core_platform, &mut account)
                  .await?;
@@ -169,7 +157,7 @@
              Ok(())
          })
          .await
-@@ -452,7 +468,7 @@
+@@ -452,7 +467,7 @@
                  message: "Failed to list versions after retries".into(),
              })?;
  
@@ -178,7 +166,7 @@
              let latest_id = output.latest_external_version_id.clone();
              let mut versions: Vec<FfiVersionEntry> = output
                  .versions
-@@ -625,7 +641,7 @@
+@@ -625,7 +640,7 @@
                      }));
                  }
              };
@@ -187,7 +175,7 @@
  
              let core_pkg_format = item.resolved_package_format(core_platform)?;
              let ext = core_pkg_format.extension();
-@@ -1015,6 +1031,14 @@
+@@ -1015,6 +1030,14 @@
              .collect()
      }
  
@@ -202,7 +190,7 @@
      fn client_arc(&self) -> Arc<AppleClient> {
          Arc::clone(&self.client.read().unwrap())
      }
-@@ -1023,6 +1047,7 @@
+@@ -1023,6 +1046,7 @@
          if let Some(acc) = self.account.read().unwrap().clone() {
              return Ok(acc);
          }
@@ -210,16 +198,22 @@
          if let Some(acc) = credential::load_account_in(&self.data_dir, self.credential_mode)? {
              *self.account.write().unwrap() = Some(acc.clone());
              return Ok(acc);
-@@ -1064,7 +1089,7 @@
+@@ -1063,8 +1087,12 @@
+         if self.account.read().unwrap().is_none() {
              return Err(FfiError::NotAuthenticated);
          }
-         credential::store_account_in(&self.data_dir, self.credential_mode, &renewed)?;
+-        credential::store_account_in(&self.data_dir, self.credential_mode, &renewed)?;
 -        let _ = client.save_cookies(&self.cookie_path);
++        if cfg!(target_os = "ios") {
++            let _ = credential::store_account_in(&self.data_dir, self.credential_mode, &renewed);
++        } else {
++            credential::store_account_in(&self.data_dir, self.credential_mode, &renewed)?;
++        }
 +        self.persist_cookies(&client);
          *self.account.write().unwrap() = Some(renewed.clone());
          Ok(renewed)
      }
-@@ -1108,7 +1133,7 @@
+@@ -1108,7 +1136,7 @@
                      platform,
                  )
                  .await?;
@@ -228,7 +222,7 @@
                  Ok(item.url)
              },
              |c, acc| async move { self.refresh_session(&c, &acc).await },
-@@ -1160,7 +1185,8 @@
+@@ -1160,7 +1188,8 @@
      cache_dir: &Path,
      data_dir: &Path,
  ) -> Result<AppleClient, FfiError> {
@@ -298,6 +292,15 @@
          ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
 --- a/ios/Resources/en.lproj/Localizable.strings
 +++ b/ios/Resources/en.lproj/Localizable.strings
+@@ -55,7 +55,7 @@
+ "account.signin.loading" = "Establishing SAP/ADI signature via Unicorn-TCI…";
+ "account.signin.loading_first_time" = "First sign-in: downloading ~35 MB of Apple signing assets…";
+ "account.signin.first_time_notice" = "First sign-in downloads ~35 MB of Apple signing assets and caches them locally. This may take a moment on slow networks — please wait.";
+-"account.signin.footer" = "Credentials are stored in the iOS Keychain via Security.framework (AfterFirstUnlockThisDeviceOnly). If this build cannot use the Keychain, they are kept in a private file inside this app's sandbox instead, protected by iOS Data Protection. They are only used to connect directly to Apple's official authentication and App Store endpoints. First sign-in automatically downloads and caches ~35 MB of Apple signing assets.";
++"account.signin.footer" = "Your Apple Account password and session are saved only in Keychain when available. Otherwise they stay in memory while the app runs. Verification codes are not saved. First sign-in downloads about 35 MB of Apple signing assets.";
+ 
+ "account.environment.section" = "Storage & Local Environment";
+ "account.environment.device_guid" = "Persistent Device GUID";
 @@ -80,7 +80,7 @@
  
  /* Search Tab & Storefront Picker */
@@ -307,6 +310,16 @@
  "search.loading_platform" = "Searching %@ (%@) App Store…";
  "search.platform_selector_accessibility" = "Target Platform";
  "search.failed_title" = "Search Failed";
+@@ -108,7 +108,8 @@
+ "detail.action.download_latest_version" = "Download Latest IPA (v%@)";
+ "detail.action.download_latest_pkg" = "Download Latest PKG";
+ "detail.action.download_latest_pkg_version" = "Download Latest PKG (v%@)";
+-"detail.action.claim_free_license" = "Claim Free App License Only";
++"detail.action.claim_free_license" = "Add to Account (Free)";
++"detail.action.open_paid_app_store" = "Buy in App Store";
+ "detail.export_only_notice" = "%@ packages are saved locally for AirDrop or Files export to your %@ device.";
+ "detail.versions.title" = "Version History & Downgrade";
+ "detail.versions.load_button" = "Fetch Versions";
 --- a/ios/Sources/Views/AccountTabView.swift
 +++ b/ios/Sources/Views/AccountTabView.swift
 @@ -29,7 +29,11 @@
@@ -426,17 +439,6 @@
          }
          .padding(.vertical, 4)
      }
---- a/ios/Resources/en.lproj/Localizable.strings
-+++ b/ios/Resources/en.lproj/Localizable.strings
-@@ -55,7 +55,7 @@
- "account.signin.loading" = "Establishing SAP/ADI signature via Unicorn-TCI…";
- "account.signin.loading_first_time" = "First sign-in: downloading ~35 MB of Apple signing assets…";
- "account.signin.first_time_notice" = "First sign-in downloads ~35 MB of Apple signing assets and caches them locally. This may take a moment on slow networks — please wait.";
--"account.signin.footer" = "Credentials are stored in the iOS Keychain via Security.framework (AfterFirstUnlockThisDeviceOnly). If this build cannot use the Keychain, they are kept in a private file inside this app's sandbox instead, protected by iOS Data Protection. They are only used to connect directly to Apple's official authentication and App Store endpoints. First sign-in automatically downloads and caches ~35 MB of Apple signing assets.";
-+"account.signin.footer" = "The password and verification code are not saved. The Apple session is kept in Keychain, or only in memory if Keychain is unavailable. Sign in again when it expires. First sign-in downloads about 35 MB of Apple signing assets.";
- 
- "account.environment.section" = "Storage & Local Environment";
- "account.environment.device_guid" = "Persistent Device GUID";
 --- a/ios/Resources/zh-Hans.lproj/Localizable.strings
 +++ b/ios/Resources/zh-Hans.lproj/Localizable.strings
 @@ -55,7 +55,7 @@
@@ -444,7 +446,36 @@
  "account.signin.loading_first_time" = "首次登录会下载约 35 MB 苹果签名资产，请稍候…";
  "account.signin.first_time_notice" = "首次登录会下载约 35 MB 苹果签名资产并缓存在本机，慢网速下请耐心等待，切勿关闭应用。";
 -"account.signin.footer" = "凭据通过 iOS Security.framework 保存在本机 Keychain（AfterFirstUnlockThisDeviceOnly）；若当前安装方式无法使用 Keychain，则改存于本应用沙盒内的私有文件，并受 iOS 数据保护（Data Protection）加密保护。凭据仅用于直连 Apple 官方认证与购买下载接口。首次登录会自动下载并缓存约 35 MB 苹果签名资产。";
-+"account.signin.footer" = "密码和验证码不会保存。Apple 会话存入本机钥匙串；如果钥匙串不可用，仅保存在内存中。会话过期后请重新登录。首次登录会下载约 35 MB 的 Apple 签名资源。";
++"account.signin.footer" = "Apple 账户密码和会话仅保存在本机钥匙串中；钥匙串不可用时，仅在应用运行期间存于内存。验证码不会保存。首次登录会下载约 35 MB 的 Apple 签名资源。";
  
  "account.environment.section" = "存储与本机环境";
  "account.environment.device_guid" = "持久化设备 GUID";
+@@ -108,7 +108,8 @@
+ "detail.action.download_latest_version" = "一键下载最新版本 IPA (v%@)";
+ "detail.action.download_latest_pkg" = "一键下载最新版本 PKG";
+ "detail.action.download_latest_pkg_version" = "一键下载最新版本 PKG (v%@)";
+-"detail.action.claim_free_license" = "仅领取免费 App 许可";
++"detail.action.claim_free_license" = "添加到账户（免费）";
++"detail.action.open_paid_app_store" = "在 App Store 购买";
+ "detail.export_only_notice" = "%@ 应用包下载后将保存在本机，可通过隔空投送（AirDrop）或「文件」导出到 %@ 设备使用。";
+ "detail.versions.title" = "历史版本与降级";
+ "detail.versions.load_button" = "查询历史版本";
+--- a/ios/Sources/Views/AppDetailView.swift
++++ b/ios/Sources/Views/AppDetailView.swift
+@@ -154,6 +154,16 @@
+                 }
+             }
+ 
++            // Paid purchases always use Apple's own confirmation screen.
++            if app.price > 0, app.id > 0,
++               let storeURL = URL(string: "https://apps.apple.com/app/id\(app.id)") {
++                Link(destination: storeURL) {
++                    Label(L10n.tr("detail.action.open_paid_app_store"), systemImage: "cart")
++                        .frame(maxWidth: .infinity)
++                }
++                .buttonStyle(.bordered)
++            }
++
+             // Free or unknown price (negative): purchase always sends price "0", so Apple safely
+             // rejects paid apps without charging while still letting free apps be claimed.
+             if app.price <= 0 {
