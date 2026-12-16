@@ -1,3 +1,44 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 3c6a3b2..3c9fb97 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1710,6 +1710,7 @@ dependencies = [
+  "reqwest",
+  "reqwest_cookie_store",
+  "rustls",
++ "rustls-webpki",
+  "ruzstd",
+  "security-framework",
+  "serde",
+@@ -1724,6 +1725,7 @@ dependencies = [
+  "tokio-util",
+  "tracing",
+  "url",
++ "webpki-roots",
+  "windows-sys 0.60.2",
+  "zip",
+ ]
+@@ -1745,6 +1747,7 @@ dependencies = [
+  "tracing",
+  "uniffi",
+  "zip",
++ "zeroize",
+ ]
+ 
+ [[package]]
+diff --git a/crates/ipatool-core/Cargo.toml b/crates/ipatool-core/Cargo.toml
+index 20e1a43..478a5e9 100644
+--- a/crates/ipatool-core/Cargo.toml
++++ b/crates/ipatool-core/Cargo.toml
+@@ -46,6 +46,8 @@ tar = { version = "0.4", optional = true }
+ getrandom = "0.3"
+ rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+ rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
++webpki = { package = "rustls-webpki", version = "0.103.13", default-features = false, features = ["std"] }
++webpki-roots = "1"
+ tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+ # 1.11+: flushes buffered response bytes before shutdown, which the OTA graceful stop relies on.
+ hyper = { version = "1.11", features = ["server", "http1"] }
 diff --git a/crates/ipatool-core/src/adi/assets.rs b/crates/ipatool-core/src/adi/assets.rs
 index 1aba212..8d28e77 100644
 --- a/crates/ipatool-core/src/adi/assets.rs
@@ -1663,6 +1704,719 @@ index da0e7d0..26e0f15 100644
  pub mod ota;
  pub mod sap;
 +pub mod signing_assets;
+diff --git a/crates/ipatool-core/src/ota/mod.rs b/crates/ipatool-core/src/ota/mod.rs
+index 55d1567..4779852 100644
+--- a/crates/ipatool-core/src/ota/mod.rs
++++ b/crates/ipatool-core/src/ota/mod.rs
+@@ -8,3 +8,6 @@ pub use manifest::{build_itms_services_url, build_manifest_plist};
+ pub use server::{
+     LanCandidate, OtaEvent, OtaServer, OtaServerConfig, OtaSessionInfo, detect_lan_candidates,
+ };
++
++mod owner_tls;
++pub use owner_tls::validate_owner_loopback_configuration;
+diff --git a/crates/ipatool-core/src/ota/owner_tls.rs b/crates/ipatool-core/src/ota/owner_tls.rs
+new file mode 100644
+index 0000000..82c2c7a
+--- /dev/null
++++ b/crates/ipatool-core/src/ota/owner_tls.rs
+@@ -0,0 +1,260 @@
++//! Owner-supplied public TLS leaf for a server bound only to 127.0.0.1.
++//! This mode cannot generate or install a CA.
++use std::net::{IpAddr, Ipv4Addr};
++use std::sync::Arc;
++use std::time::Duration;
++
++use rustls::client::{WebPkiServerVerifier, danger::ServerCertVerifier};
++use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
++use rustls::server::ResolvesServerCertUsingSni;
++use rustls::sign::CertifiedKey;
++use rustls::{RootCertStore, ServerConfig};
++
++use crate::error::IpaError;
++
++const MAX_CERTIFICATE_BYTES: usize = 96 * 1024;
++const MAX_KEY_BYTES: usize = 16 * 1024;
++
++fn invalid(message: &str) -> IpaError {
++    IpaError::Other(message.into())
++}
++
++pub(super) fn owner_hostname(input: &str) -> Result<String, IpaError> {
++    let host = input.trim().to_ascii_lowercase();
++    let parts: Vec<_> = host.split('.').collect();
++    if host.len() > 253
++        || parts.len() < 2
++        || host.ends_with(".localhost")
++        || host.ends_with(".local")
++        || !parts
++            .last()
++            .and_then(|part| part.as_bytes().first())
++            .is_some_and(u8::is_ascii_alphabetic)
++        || parts.iter().any(|label| {
++            label.is_empty()
++                || label.len() > 63
++                || label.starts_with('-')
++                || label.ends_with('-')
++                || !label
++                    .bytes()
++                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
++        })
++    {
++        return Err(invalid(
++            "Enter the dedicated DNS hostname, not a URL or an IP address.",
++        ));
++    }
++    Ok(host)
++}
++
++fn ipv4_loopback_only(mut ips: impl Iterator<Item = IpAddr>) -> bool {
++    let local = IpAddr::V4(Ipv4Addr::LOCALHOST);
++    ips.next() == Some(local) && ips.all(|ip| ip == local)
++}
++
++pub(super) async fn validate_loopback_dns(host: &str) -> Result<(), IpaError> {
++    let addrs = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((host, 443)))
++        .await
++        .map_err(|_| invalid("Timed out resolving the dedicated loopback hostname."))?
++        .map_err(|_| invalid("Could not resolve the dedicated loopback hostname."))?;
++    if !ipv4_loopback_only(addrs.map(|addr| addr.ip())) {
++        return Err(invalid(
++            "Every DNS answer for this hostname must be exactly 127.0.0.1. No IPv6 or public fallback.",
++        ));
++    }
++    Ok(())
++}
++
++pub(super) fn owner_tls_config(
++    host: &str,
++    chain_pem: &[u8],
++    key_pem: &[u8],
++) -> Result<Arc<ServerConfig>, IpaError> {
++    let roots = RootCertStore {
++        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
++    };
++    owner_tls_with_roots(host, chain_pem, key_pem, roots)
++}
++
++pub(super) fn owner_tls_with_roots(
++    host: &str,
++    chain_pem: &[u8],
++    key_pem: &[u8],
++    roots: RootCertStore,
++) -> Result<Arc<ServerConfig>, IpaError> {
++    if chain_pem.len() > MAX_CERTIFICATE_BYTES || key_pem.len() > MAX_KEY_BYTES {
++        return Err(invalid(
++            "The certificate chain or private key file is too large.",
++        ));
++    }
++    let chain_count = strictly_framed_pem_count(chain_pem, &["CERTIFICATE"])
++        .filter(|count| (1..=6).contains(count))
++        .ok_or_else(|| invalid("Import only the PEM certificate chain, leaf first."))?;
++    if strictly_framed_pem_count(
++        key_pem,
++        &["PRIVATE KEY", "EC PRIVATE KEY", "RSA PRIVATE KEY"],
++    ) != Some(1)
++    {
++        return Err(invalid(
++            "Import exactly one unencrypted PEM TLS leaf private key.",
++        ));
++    }
++    let chain = CertificateDer::pem_slice_iter(chain_pem)
++        .collect::<Result<Vec<_>, _>>()
++        .map_err(|_| invalid("Invalid PEM certificate chain."))?;
++    if chain.len() != chain_count {
++        return Err(invalid("Invalid PEM certificate chain."));
++    }
++    let (leaf, intermediates) = chain
++        .split_first()
++        .ok_or_else(|| invalid("The PEM must contain an end-entity certificate."))?;
++    let parsed = webpki::EndEntityCert::try_from(leaf)
++        .map_err(|_| invalid("Invalid end-entity certificate."))?;
++    // This is an extra restriction, not a replacement for WebPKI name validation.
++    let mut names = parsed.valid_dns_names();
++    if !names
++        .next()
++        .is_some_and(|name| name.eq_ignore_ascii_case(host))
++        || names.next().is_some()
++    {
++        return Err(invalid(
++            "Use a leaf certificate dedicated to exactly this hostname, with no wildcard or second DNS name.",
++        ));
++    }
++    drop(names);
++    let provider = Arc::new(rustls::crypto::ring::default_provider());
++    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
++        .build()
++        .map_err(|_| invalid("Could not initialize public TLS certificate validation."))?;
++    let server_name =
++        ServerName::try_from(host).map_err(|_| invalid("Invalid hostname for TLS."))?;
++    verifier
++        .verify_server_cert(leaf, intermediates, &server_name, &[], UnixTime::now())
++        .map_err(|_| {
++            invalid(
++                "This chain is not currently trusted by public WebPKI for the configured hostname.",
++            )
++        })?;
++    let private_key =
++        PrivateKeyDer::from_pem_slice(key_pem).map_err(|_| invalid("Invalid PEM TLS leaf key."))?;
++    let key = CertifiedKey::from_der(chain, private_key, &provider)
++        .map_err(|_| invalid("The TLS leaf and private key do not match or are unsupported."))?;
++    key.keys_match()
++        .map_err(|_| invalid("Could not verify that the TLS private key matches the leaf."))?;
++    let mut resolver = ResolvesServerCertUsingSni::new();
++    resolver
++        .add(host, key)
++        .map_err(|_| invalid("This TLS leaf does not validate for the configured SNI."))?;
++    let mut config = ServerConfig::builder_with_provider(provider)
++        .with_safe_default_protocol_versions()
++        .map_err(|_| invalid("Could not initialize TLS protocols."))?
++        .with_no_client_auth()
++        .with_cert_resolver(Arc::new(resolver));
++    config.alpn_protocols = vec![b"http/1.1".to_vec()];
++    Ok(Arc::new(config))
++}
++
++// Reject unrelated blocks, a second private key, and trailing data rather than
++// using the first recognized PEM and silently ignoring the rest.
++fn strictly_framed_pem_count(bytes: &[u8], labels: &[&str]) -> Option<usize> {
++    let mut current = std::str::from_utf8(bytes).ok()?.trim_ascii();
++    let mut count = 0;
++    while !current.is_empty() {
++        let (header, rest) = current.split_once('\n')?;
++        let label = labels
++            .iter()
++            .find(|label| header.trim_end_matches('\r') == format!("-----BEGIN {label}-----"))?;
++        let marker = format!("-----END {label}-----");
++        let (body, remaining) = rest.split_once(&marker)?;
++        if !body.ends_with('\n')
++            || !body.bytes().all(|byte| {
++                byte.is_ascii_alphanumeric()
++                    || byte.is_ascii_whitespace()
++                    || matches!(byte, b'+' | b'/' | b'=')
++            })
++            || (!remaining.is_empty()
++                && !remaining.starts_with('\n')
++                && !remaining.starts_with("\r\n"))
++        {
++            return None;
++        }
++        count += 1;
++        current = remaining.trim_ascii();
++    }
++    Some(count)
++}
++
++/// DNS check plus public chain/expiry/name/key check, without serving anything.
++pub async fn validate_owner_loopback_configuration(
++    host: &str,
++    chain_pem: &[u8],
++    key_pem: &[u8],
++) -> Result<String, IpaError> {
++    let host = owner_hostname(host)?;
++    owner_tls_config(&host, chain_pem, key_pem)?;
++    validate_loopback_dns(&host).await?;
++    Ok(host)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn exact_dns_only() {
++        assert_eq!(
++            owner_hostname(" Test.Example.COM ").unwrap(),
++            "test.example.com"
++        );
++        for bad in [
++            "localhost",
++            "a.local",
++            "a.localhost",
++            "127.0.0.1",
++            "::1",
++            "http://x.test",
++            "abc",
++            "*.example.com",
++            "abc.example.com:8443",
++            "one.0x1",
++        ] {
++            assert!(owner_hostname(bad).is_err(), "{bad}");
++        }
++        assert!(ipv4_loopback_only(
++            [IpAddr::V4(Ipv4Addr::LOCALHOST)].into_iter()
++        ));
++        assert!(!ipv4_loopback_only(
++            [IpAddr::V4(Ipv4Addr::LOCALHOST), "::1".parse().unwrap()].into_iter()
++        ));
++        assert!(!ipv4_loopback_only(
++            [
++                IpAddr::V4(Ipv4Addr::LOCALHOST),
++                "192.0.2.1".parse().unwrap()
++            ]
++            .into_iter()
++        ));
++        assert!(!ipv4_loopback_only(std::iter::empty()));
++    }
++
++    #[test]
++    fn rejects_extra_pem_and_trailing_text() {
++        let pem = "-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----\n";
++        assert_eq!(
++            strictly_framed_pem_count(pem.as_bytes(), &["PRIVATE KEY"]),
++            Some(1)
++        );
++        assert_eq!(
++            strictly_framed_pem_count(format!("{pem}{pem}").as_bytes(), &["PRIVATE KEY"]),
++            Some(2)
++        );
++        for suffix in [
++            "trailing data",
++            "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n",
++        ] {
++            assert_eq!(
++                strictly_framed_pem_count(format!("{pem}{suffix}").as_bytes(), &["PRIVATE KEY"]),
++                None
++            );
++        }
++    }
++}
+diff --git a/crates/ipatool-core/src/ota/server.rs b/crates/ipatool-core/src/ota/server.rs
+index 67a4ec6..3f9ffb3 100644
+--- a/crates/ipatool-core/src/ota/server.rs
++++ b/crates/ipatool-core/src/ota/server.rs
+@@ -31,6 +31,7 @@ use crate::ipa::info::{IpaMetadata, inspect_ipa};
+ use super::ca::OtaCa;
+ use super::landing::{LandingPageParams, detect_landing_lang, render_landing_html};
+ use super::manifest::{build_itms_services_url, build_manifest_plist};
++use super::owner_tls::{owner_hostname, owner_tls_config, validate_loopback_dns};
+ 
+ const DEFAULT_PREFERRED_PORT: u16 = 8443;
+ const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+@@ -97,6 +98,7 @@ pub struct OtaSessionInfo {
+     pub ipa_url: String,
+     pub itms_url: String,
+     pub ca_fingerprint: String,
++    pub owner_probe_nonce: Option<String>,
+ }
+ 
+ impl OtaSessionInfo {
+@@ -117,7 +119,41 @@ impl OtaServer {
+     pub async fn start(
+         config: OtaServerConfig,
+     ) -> Result<(Self, UnboundedReceiver<OtaEvent>), IpaError> {
++        Self::start_inner(config, None).await
++    }
++
++    /// The public TLS leaf is owned by the user. No CA creation/trust step and
++    /// no LAN listener, nor any HTTP fallback, is permitted in this mode.
++    pub async fn start_owner_loopback(
++        ipa_path: PathBuf,
++        host: &str,
++        certificate_chain: &[u8],
++        private_key: &[u8],
++    ) -> Result<(Self, UnboundedReceiver<OtaEvent>), IpaError> {
++        let host = owner_hostname(host)?;
++        let tls = owner_tls_config(&host, certificate_chain, private_key)?;
++        validate_loopback_dns(&host).await?;
++        Self::start_inner(owner_loopback_config(ipa_path, host), Some(tls)).await
++    }
++
++    async fn start_inner(
++        config: OtaServerConfig,
++        owner_tls: Option<Arc<rustls::ServerConfig>>,
++    ) -> Result<(Self, UnboundedReceiver<OtaEvent>), IpaError> {
++        let owner_loopback = owner_tls.is_some();
+         let metadata = inspect_ipa(&config.ipa_path)?;
++        if owner_loopback
++            && !metadata.platform.is_some_and(|platform| {
++                matches!(
++                    platform,
++                    crate::model::Platform::IPhone | crate::model::Platform::IPad
++                )
++            })
++        {
++            return Err(IpaError::Other(
++                "Only iPhone and iPad IPAs are eligible for local installation.".into(),
++            ));
++        }
+ 
+         let (host, interface, candidates, san_hosts) = match config.host {
+             Some(h) if !h.trim().is_empty() => {
+@@ -142,12 +178,23 @@ impl OtaServer {
+             }
+         };
+ 
+-        let ca = OtaCa::load_or_create(&config.ca_dir)?;
+-        let tls_config = ca.build_tls_server_config_for_hosts(&san_hosts)?;
++        let (tls_config, ca_der, ca_fingerprint) = if let Some(tls) = owner_tls {
++            (tls, Bytes::new(), String::new())
++        } else {
++            let ca = OtaCa::load_or_create(&config.ca_dir)?;
++            let config = ca.build_tls_server_config_for_hosts(&san_hosts)?;
++            (
++                config,
++                Bytes::from(ca.ca_der().to_vec()),
++                ca.fingerprint_sha256().to_string(),
++            )
++        };
+         let tls_acceptor = TlsAcceptor::from(tls_config);
+ 
+         // An IPv6 literal host is unreachable through the default 0.0.0.0 listener.
+-        let bind_ip = if host.contains(':') {
++        let bind_ip = if owner_loopback {
++            IpAddr::V4(Ipv4Addr::LOCALHOST)
++        } else if host.contains(':') {
+             IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+         } else {
+             config.bind_ip
+@@ -155,7 +202,11 @@ impl OtaServer {
+         let listener = bind_listener(bind_ip, config.port).await?;
+         let local_port = listener.local_addr()?.port();
+ 
+-        let token = generate_session_token()?;
++        let (token, owner_probe_nonce) = if owner_loopback {
++            (generate_owner_token()?, Some(generate_owner_token()?))
++        } else {
++            (generate_session_token()?, None)
++        };
+         let default_authority = format_authority(&host, local_port);
+ 
+         let landing_url = format!("http://{default_authority}/{token}");
+@@ -164,9 +215,6 @@ impl OtaServer {
+         let ipa_url = format!("https://{default_authority}/{token}/app.ipa");
+         let itms_url = build_itms_services_url(&manifest_url);
+ 
+-        let ca_der = Bytes::from(ca.ca_der().to_vec());
+-        let ca_fingerprint = ca.fingerprint_sha256().to_string();
+-
+         let (event_tx, event_rx) = mpsc::unbounded_channel();
+ 
+         let info = OtaSessionInfo {
+@@ -176,12 +224,21 @@ impl OtaServer {
+             candidates,
+             port: local_port,
+             token: token.clone(),
+-            landing_url,
+-            ca_cert_url,
++            landing_url: if owner_loopback {
++                String::new()
++            } else {
++                landing_url
++            },
++            ca_cert_url: if owner_loopback {
++                String::new()
++            } else {
++                ca_cert_url
++            },
+             manifest_url,
+             ipa_url,
+             itms_url,
+             ca_fingerprint: ca_fingerprint.clone(),
++            owner_probe_nonce: owner_probe_nonce.clone(),
+         };
+ 
+         let shared = Arc::new(ServerState {
+@@ -193,6 +250,7 @@ impl OtaServer {
+             token,
+             ca_der,
+             ca_fingerprint,
++            owner_probe_nonce,
+             event_tx,
+             tracker: Mutex::new(TransferTracker::default()),
+         });
+@@ -253,6 +311,7 @@ struct ServerState {
+     token: String,
+     ca_der: Bytes,
+     ca_fingerprint: String,
++    owner_probe_nonce: Option<String>,
+     event_tx: UnboundedSender<OtaEvent>,
+     tracker: Mutex<TransferTracker>,
+ }
+@@ -369,7 +428,7 @@ async fn handle_connection(
+         let conn = hyper::server::conn::http1::Builder::new()
+             .serve_connection(TokioIo::new(tls_stream), service);
+         watcher.watch(conn).await?;
+-    } else {
++    } else if state.owner_probe_nonce.is_none() {
+         let service = service_fn(move |req| {
+             let st = Arc::clone(&state);
+             async move { handle_http_request(req, st, false).await }
+@@ -409,6 +468,31 @@ async fn handle_http_request(
+         return Ok(not_found_response());
+     };
+ 
++    if let Some(nonce) = state.owner_probe_nonce.as_ref() {
++        let mut host_headers = req.headers().get_all(HOST).iter();
++        let host = host_headers.next().and_then(|value| value.to_str().ok());
++        if !is_tls
++            || req.uri().scheme().is_some()
++            || host_headers.next().is_some()
++            || !host.is_some_and(|host| host.eq_ignore_ascii_case(&state.default_authority))
++        {
++            return Ok(not_found_response());
++        }
++        match (&method, subpath) {
++            (&Method::GET, "/ping") => {
++                let _ = state.event_tx.send(OtaEvent::HttpsVerified);
++                return Ok(Response::builder()
++                    .status(StatusCode::OK)
++                    .header(CONTENT_TYPE, "text/plain")
++                    .header(CACHE_CONTROL, "no-store")
++                    .body(full_body(Bytes::from(nonce.clone())))
++                    .unwrap());
++            }
++            (&Method::GET, "/manifest.plist" | "/app.ipa") | (&Method::HEAD, "/app.ipa") => {}
++            _ => return Ok(not_found_response()),
++        }
++    }
++
+     match (method, subpath) {
+         (Method::GET, "" | "/") => {
+             let _ = state.event_tx.send(OtaEvent::LandingVisited);
+@@ -476,7 +560,11 @@ async fn handle_http_request(
+         }
+         (Method::GET, "/manifest.plist") => {
+             let _ = state.event_tx.send(OtaEvent::ManifestRequested);
+-            let authority = resolve_request_authority(&req, &state);
++            let authority = if state.owner_probe_nonce.is_some() {
++                state.default_authority.clone()
++            } else {
++                resolve_request_authority(&req, &state)
++            };
+             let ipa_url = format!("https://{authority}/{}/app.ipa", state.token);
+             let Ok(xml) = build_manifest_plist(&ipa_url, &state.metadata) else {
+                 return Ok(Response::builder()
+@@ -909,6 +997,23 @@ fn score_ipv4_interface(
+     score
+ }
+ 
++fn owner_loopback_config(ipa_path: PathBuf, host: String) -> OtaServerConfig {
++    OtaServerConfig {
++        ipa_path,
++        ca_dir: PathBuf::new(),
++        host: Some(host),
++        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
++        port: Some(0),
++    }
++}
++
++fn generate_owner_token() -> Result<String, IpaError> {
++    let mut random = [0u8; 16];
++    getrandom::fill(&mut random)
++        .map_err(|_| IpaError::Other("Could not generate local OTA session token".into()))?;
++    Ok(random.iter().map(|b| format!("{b:02x}")).collect())
++}
++
+ fn generate_session_token() -> Result<String, IpaError> {
+     const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+     let mut random = [0u8; 6];
+@@ -954,6 +1059,11 @@ mod tests {
+             plist::Value::String("OTA Test App".into()),
+         );
+ 
++        info.insert(
++            "DTPlatformName".into(),
++            plist::Value::String("iphoneos".into()),
++        );
++
+         let mut info_bytes = Vec::new();
+         plist::to_writer_binary(&mut info_bytes, &info).unwrap();
+ 
+@@ -969,6 +1079,193 @@ mod tests {
+         std::fs::read(path).unwrap()
+     }
+ 
++    #[tokio::test]
++    async fn owner_loopback_real_tls_exact_original_bytes() {
++        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
++        use reqwest::StatusCode;
++        use rustls::RootCertStore;
++
++        // Fixture CAs/leaf exist in memory only, and use an isolated test trust
++        // store. The production entry point must reject this chain.
++        let host = "ipa-test.example";
++        let root_key = KeyPair::generate().unwrap();
++        let mut root_params = CertificateParams::default();
++        root_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
++        root_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
++        let root = root_params.self_signed(&root_key).unwrap();
++        let key = KeyPair::generate().unwrap();
++        let mut leaf_params = CertificateParams::new(vec![host.to_string()]).unwrap();
++        leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
++        leaf_params
++            .distinguished_name
++            .push(rcgen::DnType::CommonName, host);
++        let leaf = leaf_params.signed_by(&key, &root, &root_key).unwrap();
++        let leaf_pem = leaf.pem();
++        let key_pem = key.serialize_pem();
++        let mut roots = RootCertStore::empty();
++        roots.add(root.der().clone()).unwrap();
++        assert!(super::owner_tls_config(host, leaf_pem.as_bytes(), key_pem.as_bytes()).is_err());
++        let mismatched = KeyPair::generate().unwrap().serialize_pem();
++        assert!(
++            super::super::owner_tls::owner_tls_with_roots(
++                host,
++                leaf_pem.as_bytes(),
++                mismatched.as_bytes(),
++                roots.clone()
++            )
++            .is_err()
++        );
++        assert!(
++            super::super::owner_tls::owner_tls_with_roots(
++                "wrong.example",
++                leaf_pem.as_bytes(),
++                key_pem.as_bytes(),
++                roots.clone()
++            )
++            .is_err()
++        );
++        let tls = super::super::owner_tls::owner_tls_with_roots(
++            host,
++            leaf_pem.as_bytes(),
++            key_pem.as_bytes(),
++            roots,
++        )
++        .unwrap();
++
++        let dir =
++            std::env::temp_dir().join(format!("owner-ota-{}", generate_owner_token().unwrap()));
++        std::fs::create_dir(&dir).unwrap();
++        let path = dir.join("fixture.ipa");
++        let bytes = create_sample_ipa(&path, 150 * 1024);
++        let (server, mut events) =
++            OtaServer::start_inner(owner_loopback_config(path.clone(), host.into()), Some(tls))
++                .await
++                .unwrap();
++        let info = server.info();
++        assert!(info.ca_cert_url.is_empty());
++        assert!(info.ca_fingerprint.is_empty());
++        assert!(info.landing_url.is_empty());
++        assert!(info.token.len() == 32);
++        assert!(
++            TcpStream::connect((Ipv4Addr::new(127, 0, 0, 2), info.port))
++                .await
++                .is_err()
++        );
++
++        let client = reqwest::Client::builder()
++            .tls_built_in_root_certs(false)
++            .add_root_certificate(reqwest::Certificate::from_der(root.der().as_ref()).unwrap())
++            .resolve(host, (Ipv4Addr::LOCALHOST, info.port).into())
++            .no_proxy()
++            .connect_timeout(Duration::from_secs(2))
++            .timeout(Duration::from_secs(4))
++            .build()
++            .unwrap();
++        let base = format!("https://{host}:{}/{}", info.port, info.token);
++        let ping = client.get(format!("{base}/ping")).send().await.unwrap();
++        assert_eq!(ping.status(), StatusCode::OK);
++        let nonce = ping.text().await.unwrap();
++        assert_eq!(Some(&nonce), info.owner_probe_nonce.as_ref());
++        assert_ne!(nonce, info.token);
++        assert_eq!(
++            client
++                .get(format!("{base}/ca.cer"))
++                .send()
++                .await
++                .unwrap()
++                .status(),
++            StatusCode::NOT_FOUND
++        );
++        assert_eq!(
++            client
++                .get(format!("{base}/"))
++                .send()
++                .await
++                .unwrap()
++                .status(),
++            StatusCode::NOT_FOUND
++        );
++        assert_eq!(
++            client
++                .get(format!("{base}/manifest.plist"))
++                .header("host", "wrong.example")
++                .send()
++                .await
++                .unwrap()
++                .status(),
++            StatusCode::NOT_FOUND
++        );
++        assert_eq!(
++            client
++                .get(format!("https://{host}:{}/wrong-token/app.ipa", info.port))
++                .send()
++                .await
++                .unwrap()
++                .status(),
++            StatusCode::NOT_FOUND
++        );
++        assert!(
++            client
++                .get(info.ipa_url.replacen("https://", "http://", 1))
++                .send()
++                .await
++                .is_err()
++        );
++
++        let xml = client
++            .get(&info.manifest_url)
++            .send()
++            .await
++            .unwrap()
++            .bytes()
++            .await
++            .unwrap();
++        let plist: plist::Value = plist::from_bytes(&xml).unwrap();
++        let item = &plist.as_dictionary().unwrap()["items"].as_array().unwrap()[0];
++        let assets = &item.as_dictionary().unwrap()["assets"];
++        assert_eq!(
++            assets.as_array().unwrap()[0].as_dictionary().unwrap()["url"].as_string(),
++            Some(info.ipa_url.as_str())
++        );
++        let suffix = client
++            .get(&info.ipa_url)
++            .header("Range", "bytes=-317")
++            .send()
++            .await
++            .unwrap();
++        assert_eq!(suffix.status(), StatusCode::PARTIAL_CONTENT);
++        assert_eq!(
++            &suffix.bytes().await.unwrap()[..],
++            &bytes[bytes.len() - 317..]
++        );
++        while let Ok(event) = events.try_recv() {
++            assert_ne!(
++                event,
++                OtaEvent::TransferComplete {
++                    total: bytes.len() as u64
++                }
++            );
++        }
++        let original = client.get(&info.ipa_url).send().await.unwrap();
++        assert_eq!(original.status(), StatusCode::OK);
++        assert_eq!(&original.bytes().await.unwrap()[..], &bytes[..]);
++        assert_eq!(std::fs::read(path).unwrap(), bytes);
++        let sent = tokio::time::timeout(Duration::from_secs(2), async {
++            while let Some(event) = events.recv().await {
++                if let OtaEvent::TransferComplete { total } = event {
++                    return total;
++                }
++            }
++            0
++        })
++        .await
++        .unwrap();
++        assert_eq!(sent, bytes.len() as u64);
++        server.shutdown();
++        server.stopped().await;
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++
+     #[tokio::test]
+     async fn serves_http_landing_ca_and_https_manifest_and_ranged_ipa_on_single_port() {
+         let base_dir =
 diff --git a/crates/ipatool-core/src/sap/assets/mod.rs b/crates/ipatool-core/src/sap/assets/mod.rs
 index 7c542e9..bf0db0e 100644
 --- a/crates/ipatool-core/src/sap/assets/mod.rs
@@ -1934,8 +2688,20 @@ index 0000000..c4ebc20
 +        assert_eq!(check_files(&scratch.0, spec), CacheState::Invalid);
 +    }
 +}
+diff --git a/crates/ipatool-ffi/Cargo.toml b/crates/ipatool-ffi/Cargo.toml
+index 4875c27..4a9d4c7 100644
+--- a/crates/ipatool-ffi/Cargo.toml
++++ b/crates/ipatool-ffi/Cargo.toml
+@@ -31,6 +31,7 @@ tracing.workspace = true
+ time.workspace = true
+ futures-util = "0.3"
+ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "cookies", "stream"] }
++zeroize = "1"
+ uniffi = { version = "0.33", features = ["tokio"] }
+ 
+ [target.'cfg(not(target_os = "ios"))'.dependencies]
 diff --git a/crates/ipatool-ffi/src/lib.rs b/crates/ipatool-ffi/src/lib.rs
-index 87ce3b2..971b642 100644
+index 87ce3b2..ca94e39 100644
 --- a/crates/ipatool-ffi/src/lib.rs
 +++ b/crates/ipatool-ffi/src/lib.rs
 @@ -3,6 +3,7 @@ mod records;
@@ -1988,7 +2754,7 @@ index 87ce3b2..971b642 100644
              registry: Mutex::new(registry),
              inflight_downloads: Mutex::new(HashMap::new()),
          }))
-@@ -290,8 +298,14 @@ impl IpatoolCore {
+@@ -290,8 +298,22 @@ impl IpatoolCore {
              match auth_res {
                  Ok(mut account) => {
                      account.password = Some(password);
@@ -1997,15 +2763,23 @@ index 87ce3b2..971b642 100644
 +                    if cfg!(target_os = "ios") {
 +                        // The owner opted in to device Keychain only. If this container cannot
 +                        // use Keychain, keep the authenticated session in memory.
-+                        let _ = credential::store_account_in(&self.data_dir, self.credential_mode, &account);
++                        let _ = credential::store_account_in(
++                            &self.data_dir,
++                            self.credential_mode,
++                            &account,
++                        );
 +                    } else {
-+                        credential::store_account_in(&self.data_dir, self.credential_mode, &account)?;
++                        credential::store_account_in(
++                            &self.data_dir,
++                            self.credential_mode,
++                            &account,
++                        )?;
 +                        self.persist_cookies(&client);
 +                    }
                      let info = FfiAccountInfo::from(&account);
                      *self.account.write().unwrap() = Some(account);
                      Ok(info)
-@@ -319,17 +333,13 @@ impl IpatoolCore {
+@@ -319,17 +341,15 @@ impl IpatoolCore {
      /// Signs out of the current Apple ID, clearing Keychain credentials, session cookies,
      /// and any half-finished 2FA sign-in.
      pub fn logout(&self) -> Result<(), FfiError> {
@@ -2024,12 +2798,14 @@ index 87ce3b2..971b642 100644
 +        let cookies = match std::fs::remove_file(&self.cookie_path) {
 +            Ok(()) => Ok(()),
 +            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-+            Err(e) => Err(FfiError::Io { message: e.to_string() }),
++            Err(e) => Err(FfiError::Io {
++                message: e.to_string(),
++            }),
 +        };
          *self.account.write().unwrap() = None;
          let fresh_client = build_apple_client(
              &self.machine,
-@@ -338,7 +348,8 @@ impl IpatoolCore {
+@@ -338,7 +358,8 @@ impl IpatoolCore {
              &self.data_dir,
          )?;
          *self.client.write().unwrap() = Arc::new(fresh_client);
@@ -2039,7 +2815,7 @@ index 87ce3b2..971b642 100644
      }
  
      /// Searches the App Store catalog for `platform` (`iphone`, `ipad`, `appletv`, `macos`, `visionos`)
-@@ -369,7 +380,9 @@ impl IpatoolCore {
+@@ -369,7 +390,9 @@ impl IpatoolCore {
          .await
      }
  
@@ -2050,7 +2826,7 @@ index 87ce3b2..971b642 100644
      pub async fn lookup_app(
          self: Arc<Self>,
          bundle_id: String,
-@@ -384,6 +397,36 @@ impl IpatoolCore {
+@@ -384,6 +407,37 @@ impl IpatoolCore {
              let core_platform = Platform::from(platform);
              let cc = normalize_country(&country, self.account_country().as_deref());
              let client = self.client_arc();
@@ -2080,14 +2856,15 @@ index 87ce3b2..971b642 100644
 +                    }
 +                };
 +                let direct = is_ios.then(|| async {
-+                    self.lookup_authorized_ios_id(&client, id, core_platform).await
++                    self.lookup_authorized_ios_id(&client, id, core_platform)
++                        .await
 +                });
 +                return resolve_numeric_lookup(catalogue, history, direct).await;
 +            }
              let app = api::lookup::lookup(&client, trimmed, &cc, core_platform).await?;
              Ok(app.map(|a| FfiApp::from_core(a, core_platform)))
          })
-@@ -402,7 +445,7 @@ impl IpatoolCore {
+@@ -402,7 +456,7 @@ impl IpatoolCore {
              let mut account = self.require_account()?;
              self.purchase_with_reauth(&client, app_id, core_platform, &mut account)
                  .await?;
@@ -2096,7 +2873,7 @@ index 87ce3b2..971b642 100644
              Ok(())
          })
          .await
-@@ -452,7 +495,7 @@ impl IpatoolCore {
+@@ -452,7 +506,7 @@ impl IpatoolCore {
                  message: "Failed to list versions after retries".into(),
              })?;
  
@@ -2105,7 +2882,7 @@ index 87ce3b2..971b642 100644
              let latest_id = output.latest_external_version_id.clone();
              let mut versions: Vec<FfiVersionEntry> = output
                  .versions
-@@ -625,7 +668,7 @@ impl IpatoolCore {
+@@ -625,7 +679,7 @@ impl IpatoolCore {
                      }));
                  }
              };
@@ -2114,7 +2891,74 @@ index 87ce3b2..971b642 100644
  
              let core_pkg_format = item.resolved_package_format(core_platform)?;
              let ext = core_pkg_format.extension();
-@@ -965,6 +1008,29 @@ impl IpatoolCore {
+@@ -959,12 +1013,98 @@ impl IpatoolCore {
+         .await
+     }
+ 
++    /// Checks the owner's public TLS certificate, dedicated key, and DNS only.
++    pub async fn validate_owner_loopback_tls(
++        self: Arc<Self>,
++        hostname: String,
++        certificate_chain: Vec<u8>,
++        private_key: Vec<u8>,
++    ) -> Result<String, FfiError> {
++        let private_key = zeroize::Zeroizing::new(private_key);
++        run_on_tokio(async move {
++            Ok(ipatool_core::ota::validate_owner_loopback_configuration(
++                &hostname,
++                &certificate_chain,
++                &private_key,
++            )
++            .await?)
++        })
++        .await
++    }
++
++    /// Give an already-downloaded iPhone/iPad IPA to the native installer over
++    /// the owner's verified TLS loopback only. No fallback to a local CA.
++    pub async fn start_owner_loopback_ota(
++        self: Arc<Self>,
++        download_id: String,
++        hostname: String,
++        certificate_chain: Vec<u8>,
++        private_key: Vec<u8>,
++        listener: Option<Arc<dyn FfiOtaEventCallback>>,
++    ) -> Result<Arc<FfiOtaServerHandle>, FfiError> {
++        let private_key = zeroize::Zeroizing::new(private_key);
++        run_on_tokio(async move {
++            let path = self
++                .registry
++                .lock()
++                .unwrap()
++                .list()?
++                .into_iter()
++                .find(|item| {
++                    item.id == download_id
++                        && item.supports_local_ios_install
++                        && item.package_format == FfiPackageFormat::Ipa
++                })
++                .map(|item| PathBuf::from(item.file_path))
++                .ok_or_else(|| FfiError::Io {
++                    message: "This iPhone or iPad IPA is not in completed downloads.".into(),
++                })?;
++            let (server, mut event_rx) =
++                OtaServer::start_owner_loopback(path, &hostname, &certificate_chain, &private_key)
++                    .await?;
++            if let Some(cb) = listener {
++                tokio::spawn(async move {
++                    while let Some(ev) = event_rx.recv().await {
++                        cb.on_event(FfiOtaEvent::from(ev));
++                    }
++                });
++            }
++            Ok(FfiOtaServerHandle::new(server))
++        })
++        .await
++    }
++
+     /// Returns the SHA-256 fingerprint of the persistent local OTA Root CA (creating it if needed).
+     pub fn ota_ca_fingerprint(&self) -> Result<String, FfiError> {
+         let ca = OtaCa::load_or_create(&self.ota_ca_dir)?;
          Ok(ca.fingerprint_sha256().to_string())
      }
  
@@ -2133,7 +2977,9 @@ index 87ce3b2..971b642 100644
 +    }
 +
 +    /// Re-downloads the pinned signing components from Apple without a login.
-+    pub async fn refresh_signing_assets(self: Arc<Self>) -> Result<FfiSigningAssetStatus, FfiError> {
++    pub async fn refresh_signing_assets(
++        self: Arc<Self>,
++    ) -> Result<FfiSigningAssetStatus, FfiError> {
 +        run_on_tokio(async move {
 +            let _guard = self.signing_assets_lock.lock().await;
 +            Ok(signing_assets::refresh(&self.cache_dir).await?.into())
@@ -2144,17 +2990,20 @@ index 87ce3b2..971b642 100644
      /// Returns total disk bytes occupied by what `clear_cache` purges: cached assets
      /// (`cache_dir`) and `.partial` files of downloads that are not running.
      pub fn cache_size_bytes(&self) -> u64 {
-@@ -981,6 +1047,9 @@ impl IpatoolCore {
+@@ -981,6 +1121,12 @@ impl IpatoolCore {
      /// are not running, returning the number of bytes freed while preserving credentials,
      /// ADI state, OTA Root CA, and completed downloads.
      pub fn clear_cache(&self) -> Result<u64, FfiError> {
-+        let _guard = self.signing_assets_lock.try_lock().map_err(|_| FfiError::Internal {
-+            message: "Wait for the signing components check or download to finish".into(),
-+        })?;
++        let _guard = self
++            .signing_assets_lock
++            .try_lock()
++            .map_err(|_| FfiError::Internal {
++                message: "Wait for the signing components check or download to finish".into(),
++            })?;
          let before = directory_size(&self.cache_dir);
          if self.cache_dir.exists() {
              std::fs::remove_dir_all(&self.cache_dir)?;
-@@ -1015,14 +1084,81 @@ impl IpatoolCore {
+@@ -1015,14 +1161,94 @@ impl IpatoolCore {
              .collect()
      }
  
@@ -2172,9 +3021,12 @@ index 87ce3b2..971b642 100644
  
 +    fn verify_lookup_account(&self, client: &Arc<AppleClient>, dsid: &str) -> Result<(), FfiError> {
 +        if Arc::ptr_eq(client, &self.client_arc())
-+            && self.account.read().unwrap().as_ref().is_some_and(|active| {
-+                active.directory_services_id == dsid
-+            })
++            && self
++                .account
++                .read()
++                .unwrap()
++                .as_ref()
++                .is_some_and(|active| active.directory_services_id == dsid)
 +        {
 +            Ok(())
 +        } else {
@@ -2183,7 +3035,10 @@ index 87ce3b2..971b642 100644
 +    }
 +
 +    async fn lookup_owned_id(
-+        &self, client: &Arc<AppleClient>, id: i64, platform: Platform,
++        &self,
++        client: &Arc<AppleClient>,
++        id: i64,
++        platform: Platform,
 +    ) -> Result<Option<FfiApp>, FfiError> {
 +        let mut account = self.require_account()?;
 +        let dsid = account.directory_services_id.clone();
@@ -2203,17 +3058,19 @@ index 87ce3b2..971b642 100644
 +    }
 +
 +    async fn lookup_authorized_ios_id(
-+        &self, client: &Arc<AppleClient>, id: i64, platform: Platform,
++        &self,
++        client: &Arc<AppleClient>,
++        id: i64,
++        platform: Platform,
 +    ) -> Result<FfiApp, FfiError> {
 +        let mut account = self.require_account()?;
 +        let dsid = account.directory_services_id.clone();
 +        self.verify_lookup_account(client, &dsid)?;
 +        // Existing iOS commerce path: Apple's account entitlement/availability
 +        // checks are authoritative. No purchase call and no archive is loaded.
-+        let result = api::download::get_download_info_for_platform(
-+            client, id, &account, None, platform,
-+        )
-+        .await;
++        let result =
++            api::download::get_download_info_for_platform(client, id, &account, None, platform)
++                .await;
 +        let item = match result {
 +            Err(error) if error.is_token_expired() => {
 +                self.verify_lookup_account(client, &dsid)?;
@@ -2225,18 +3082,23 @@ index 87ce3b2..971b642 100644
 +            result => result?,
 +        };
 +        self.verify_lookup_account(client, &dsid)?;
-+        Ok(account_redownload_app(item.to_redownload_app(id)?, platform))
++        Ok(account_redownload_app(
++            item.to_redownload_app(id)?,
++            platform,
++        ))
 +    }
 +
      fn require_account(&self) -> Result<Account, FfiError> {
          if let Some(acc) = self.account.read().unwrap().clone() {
              return Ok(acc);
          }
-+        if cfg!(target_os = "ios") { return Err(FfiError::NotAuthenticated); }
++        if cfg!(target_os = "ios") {
++            return Err(FfiError::NotAuthenticated);
++        }
          if let Some(acc) = credential::load_account_in(&self.data_dir, self.credential_mode)? {
              *self.account.write().unwrap() = Some(acc.clone());
              return Ok(acc);
-@@ -1063,8 +1199,12 @@ impl IpatoolCore {
+@@ -1063,8 +1289,12 @@ impl IpatoolCore {
          if self.account.read().unwrap().is_none() {
              return Err(FfiError::NotAuthenticated);
          }
@@ -2251,7 +3113,7 @@ index 87ce3b2..971b642 100644
          *self.account.write().unwrap() = Some(renewed.clone());
          Ok(renewed)
      }
-@@ -1108,7 +1248,7 @@ impl IpatoolCore {
+@@ -1108,7 +1338,7 @@ impl IpatoolCore {
                      platform,
                  )
                  .await?;
@@ -2260,7 +3122,7 @@ index 87ce3b2..971b642 100644
                  Ok(item.url)
              },
              |c, acc| async move { self.refresh_session(&c, &acc).await },
-@@ -1145,6 +1285,35 @@ impl IpatoolCore {
+@@ -1145,6 +1375,35 @@ impl IpatoolCore {
      }
  }
  
@@ -2296,17 +3158,21 @@ index 87ce3b2..971b642 100644
  fn map_ffi_reauth_error(err: FfiError) -> ClientError {
      match err {
          FfiError::NotAuthenticated => ClientError::Store(StoreError::SignInRequired),
-@@ -1160,7 +1329,8 @@ fn build_apple_client(
+@@ -1160,7 +1419,12 @@ fn build_apple_client(
      cache_dir: &Path,
      data_dir: &Path,
  ) -> Result<AppleClient, FfiError> {
 -    let client = AppleClient::new(machine.clone(), Some(cookie_path), cache_dir)
-+    let cookie_source = if cfg!(target_os = "ios") { None } else { Some(cookie_path) };
++    let cookie_source = if cfg!(target_os = "ios") {
++        None
++    } else {
++        Some(cookie_path)
++    };
 +    let client = AppleClient::new(machine.clone(), cookie_source, cache_dir)
          .map(|c| c.with_adi_state_dir(data_dir.join("adi")))?;
      Ok(client)
  }
-@@ -1236,6 +1406,30 @@ mod tests {
+@@ -1236,6 +1500,30 @@ mod tests {
          dir
      }
  
@@ -2337,7 +3203,7 @@ index 87ce3b2..971b642 100644
      fn write_sample_ipa(path: &Path, supported_platform: Option<&str>) {
          let file = std::fs::File::create(path).unwrap();
          let mut zip = zip::ZipWriter::new(file);
-@@ -1529,6 +1723,37 @@ mod tests {
+@@ -1529,6 +1817,44 @@ mod tests {
          let _ = std::fs::remove_dir_all(&root);
      }
  
@@ -2347,36 +3213,43 @@ index 87ce3b2..971b642 100644
 +            Ok(Some(100_i64)),
 +            async { panic!("do not access history for a public catalogue hit") },
 +            Some(async { panic!("do not check the account for a public catalogue hit") }),
-+        ).await;
++        )
++        .await;
 +        assert_eq!(public_hit, Ok(Some(100)));
 +
 +        let owned_hit = resolve_numeric_lookup(
 +            Err("public catalogue failed"),
 +            async { Ok(Some(100_i64)) },
 +            Some(async { panic!("a known history hit does not need a direct metadata request") }),
-+        ).await;
++        )
++        .await;
 +        assert_eq!(owned_hit, Ok(Some(100)));
 +
 +        let direct_hit = resolve_numeric_lookup(
 +            Err("public catalogue failed"),
 +            async { Err("history endpoint unavailable") },
 +            Some(async { Ok(100_i64) }),
-+        ).await;
++        )
++        .await;
 +        assert_eq!(direct_hit, Ok(Some(100)));
 +
 +        let denied = resolve_numeric_lookup(
 +            Ok(None::<i64>),
 +            async { Ok(None) },
 +            Some(async { Err("Apple refused redownload for the current account") }),
-+        ).await;
-+        assert_eq!(denied, Err("Apple refused redownload for the current account"));
++        )
++        .await;
++        assert_eq!(
++            denied,
++            Err("Apple refused redownload for the current account")
++        );
 +    }
 +
      #[test]
      fn an_overridden_data_dir_keeps_the_account_out_of_the_keychain() {
          let root = temp_test_root("credentials");
 diff --git a/crates/ipatool-ffi/src/types.rs b/crates/ipatool-ffi/src/types.rs
-index 11d63f8..af07498 100644
+index 11d63f8..06f1864 100644
 --- a/crates/ipatool-ffi/src/types.rs
 +++ b/crates/ipatool-ffi/src/types.rs
 @@ -4,10 +4,47 @@ use ipatool_core::model::app::App;
@@ -2443,8 +3316,37 @@ index 11d63f8..af07498 100644
              platform: FfiPlatform::from(platform),
          }
      }
+@@ -335,6 +374,7 @@ pub struct FfiOtaSessionInfo {
+     /// HTTPS probe endpoint (`https://localhost:{port}/{token}/ping`) used by iOS
+     /// `URLSession` to verify system Root CA trust before launching `itms-services://`.
+     pub ping_url: String,
++    pub owner_probe_nonce: Option<String>,
+     pub landing_url: String,
+     pub ca_fingerprint: String,
+     pub display_name: String,
+@@ -346,7 +386,11 @@ pub struct FfiOtaSessionInfo {
+ impl From<&OtaSessionInfo> for FfiOtaSessionInfo {
+     fn from(info: &OtaSessionInfo) -> Self {
+         let ping_url = format!("https://{}:{}/{}/ping", info.host, info.port, info.token);
+-        let http_ipa_url = format!("http://127.0.0.1:{}/{}/app.ipa", info.port, info.token);
++        let http_ipa_url = if info.owner_probe_nonce.is_some() {
++            String::new()
++        } else {
++            format!("http://127.0.0.1:{}/{}/app.ipa", info.port, info.token)
++        };
+         Self {
+             port: info.port,
+             token: info.token.clone(),
+@@ -356,6 +400,7 @@ impl From<&OtaSessionInfo> for FfiOtaSessionInfo {
+             ipa_url: info.ipa_url.clone(),
+             http_ipa_url,
+             ping_url,
++            owner_probe_nonce: info.owner_probe_nonce.clone(),
+             landing_url: info.landing_url.clone(),
+             ca_fingerprint: info.ca_fingerprint.clone(),
+             display_name: info.metadata.display_name.clone(),
 diff --git a/ios/Resources/en.lproj/Localizable.strings b/ios/Resources/en.lproj/Localizable.strings
-index af71b9a..a2064ea 100644
+index af71b9a..39f8d1c 100644
 --- a/ios/Resources/en.lproj/Localizable.strings
 +++ b/ios/Resources/en.lproj/Localizable.strings
 @@ -55,7 +55,7 @@
@@ -2537,8 +3439,36 @@ index af71b9a..a2064ea 100644
  "downloads.row.install_ota" = "Install";
  "downloads.row.install_disabled" = "Install Unavailable";
  "downloads.row.export" = "Export";
+@@ -184,3 +231,27 @@
+ "ca_guide.step3.detail" = "Go to Settings → General → About → Certificate Trust Settings (at the very bottom), enable full trust for \"ipatool Local OTA Root CA\", then return to ipatool to start installation automatically!";
+ "ca_guide.verify_button" = "I've Trusted the CA — Verify & Install";
+ "ca_guide.auto_verify_hint" = "Tip: Returning to ipatool from Settings automatically probes the local HTTPS endpoint and launches installation once trusted.";
++
++/* Owner TLS-only localhost installer prototype */
++"local_ota.setup" = "Local Install Setup (Prototype)";
++"local_ota.host" = "Dedicated DNS hostname";
++"local_ota.choose_chain" = "Choose TLS certificate chain";
++"local_ota.choose_key" = "Choose TLS leaf private key";
++"local_ota.validate_save" = "Validate and Save Locally";
++"local_ota.remove" = "Remove TLS configuration";
++"local_ota.saved_host" = "Configured host: %@";
++"local_ota.setup_ready" = "Configuration saved. A local install button now appears beside eligible downloads.";
++"local_ota.setup_help" = "Use your own dedicated DNS name with only a 127.0.0.1 A record and a matching public-CA TLS leaf. Choose its PEM chain (leaf first) and single unencrypted leaf key from Files. Do not use a shared key, wildcard certificate, self-signed root, or an identity you use elsewhere. The identity is stored in this device’s Keychain and never uploaded.";
++"local_ota.install_help" = "This prototype keeps the saved IPA on the iPhone. iOS still checks the signature, provisioning or App Store license, and may ask you to confirm. If iOS suspends IPA Finder, delivery may stop. The sender cannot know if installation succeeds.";
++"local_ota.no_setup" = "Configure a local TLS identity first.";
++"local_ota.keychain_error" = "Could not access the local TLS identity in this app’s Keychain. No file fallback is used.";
++"local_ota.pem_read_error" = "Could not read the selected PEM file. Use a complete local certificate chain or key file.";
++"local_ota.preflight_failed" = "The iPhone could not reach the verified local TLS session. Check the dedicated DNS record and certificate. No alternative host was used.";
++"local_ota.expired" = "The local transfer window ended. Reopen IPA Finder and try again.";
++"local_ota.status_title" = "Local IPA transfer";
++"local_ota.checking" = "Checking local HTTPS…";
++"local_ota.requested" = "Install requested. Confirm in iOS if prompted.";
++"local_ota.sending" = "Sending the exact IPA to iOS…";
++"local_ota.sent" = "Package sent to iOS. Check the Home Screen for the actual result.";
++"local_ota.system_open_failed" = "iOS did not accept the install link. Nothing was reported installed.";
++"local_ota.install" = "Install Locally (Prototype)";
 diff --git a/ios/Resources/zh-Hans.lproj/Localizable.strings b/ios/Resources/zh-Hans.lproj/Localizable.strings
-index 7e080c4..d9e6982 100644
+index 7e080c4..24d14d9 100644
 --- a/ios/Resources/zh-Hans.lproj/Localizable.strings
 +++ b/ios/Resources/zh-Hans.lproj/Localizable.strings
 @@ -55,7 +55,7 @@
@@ -2631,6 +3561,34 @@ index 7e080c4..d9e6982 100644
  "downloads.row.install_ota" = "本机安装";
  "downloads.row.install_disabled" = "不支持本机安装";
  "downloads.row.export" = "导出";
+@@ -184,3 +231,27 @@
+ "ca_guide.step3.detail" = "前往「设置 → 通用 → 关于本机 → 证书信任设置（滑到最底部）」，打开 ipatool Local OTA Root CA 右侧开关并确认，然后切回本应用即可自动触发安装！";
+ "ca_guide.verify_button" = "我已完成信任，立即检测并安装";
+ "ca_guide.auto_verify_hint" = "提示：从系统「设置」切回本应用时会自动检测 HTTPS 信任状态并自动拉起安装。";
++
++/* Owner TLS-only localhost installer prototype */
++"local_ota.setup" = "本机安装设置（试验）";
++"local_ota.host" = "专用 DNS 主机名";
++"local_ota.choose_chain" = "选择 TLS 证书链";
++"local_ota.choose_key" = "选择 TLS 叶证书私钥";
++"local_ota.validate_save" = "验证并保存在本机";
++"local_ota.remove" = "移除 TLS 配置";
++"local_ota.saved_host" = "已配置主机：%@";
++"local_ota.setup_ready" = "配置已保存。可尝试本机安装的下载项旁会显示按钮。";
++"local_ota.setup_help" = "请使用专用 DNS 名称，仅设置指向 127.0.0.1 的 A 记录，并使用匹配的公共 CA 叶证书。从“文件”选择 PEM 证书链（叶证书在首位）和一把未加密的叶证书私钥。请勿使用共享密钥、通配符证书、自签名根证书或其他服务的身份。身份仅保存在本机钥匙串，不会上传。";
++"local_ota.install_help" = "该试验功能不会上传本机 IPA。iOS 仍会检查签名、描述文件或 App Store 许可，并可能要求确认。若 iOS 暂停 IPA Finder，传输可能中断。发送端无法判断是否安装成功。";
++"local_ota.no_setup" = "请先配置本机 TLS 身份。";
++"local_ota.keychain_error" = "无法访问本应用钥匙串中的本机 TLS 身份。不会改为写入文件。";
++"local_ota.pem_read_error" = "无法读取所选 PEM 文件。请选择完整的本机证书链或密钥文件。";
++"local_ota.preflight_failed" = "iPhone 无法连接到经验证的本机 TLS 会话。请检查专用 DNS 记录和证书。未使用其他主机。";
++"local_ota.expired" = "本机传输时段已结束。请重新打开 IPA Finder 后重试。";
++"local_ota.status_title" = "本机 IPA 传输";
++"local_ota.checking" = "正在检查本机 HTTPS…";
++"local_ota.requested" = "已发起安装请求。若 iOS 提示，请确认。";
++"local_ota.sending" = "正在将原始 IPA 传输给 iOS…";
++"local_ota.sent" = "软件包已发给 iOS。请在主屏幕查看结果。";
++"local_ota.system_open_failed" = "iOS 未接受安装链接。未确认任何应用已安装。";
++"local_ota.install" = "本机安装（试验）";
 diff --git a/ios/Sources/Models/AppStoreModel.swift b/ios/Sources/Models/AppStoreModel.swift
 index 40f4ec4..a2cbd2f 100644
 --- a/ios/Sources/Models/AppStoreModel.swift
@@ -2747,6 +3705,290 @@ index 40f4ec4..a2cbd2f 100644
              cancelToken: token,
              stageText: L10n.tr("download.stage.initializing"),
              receivedBytes: 0,
+diff --git a/ios/Sources/Models/OwnerLoopbackInstaller.swift b/ios/Sources/Models/OwnerLoopbackInstaller.swift
+new file mode 100644
+index 0000000..f8744b0
+--- /dev/null
++++ b/ios/Sources/Models/OwnerLoopbackInstaller.swift
+@@ -0,0 +1,278 @@
++import Foundation
++import Security
++import SwiftUI
++import UIKit
++
++private struct OwnerLoopbackMaterial: Codable, Sendable {
++    let host: String
++    let certificateChain: Data
++    let privateKey: Data
++}
++
++/// A separate, non-synchronizing Keychain item. No file or preferences fallback.
++private enum OwnerLoopbackKeychain {
++    private static let attributes: [String: Any] = [
++        kSecClass as String: kSecClassGenericPassword,
++        kSecAttrService as String: "com.personal.ipafinder.loopback-tls.v1",
++        kSecAttrAccount as String: "owner",
++        kSecAttrSynchronizable as String: false,
++    ]
++
++    enum Problem: Error { case unavailable }
++
++    static func load() throws -> OwnerLoopbackMaterial? {
++        var query = attributes
++        query[kSecReturnData as String] = true
++        query[kSecMatchLimit as String] = kSecMatchLimitOne
++        var item: CFTypeRef?
++        let status = SecItemCopyMatching(query as CFDictionary, &item)
++        if status == errSecItemNotFound { return nil }
++        guard status == errSecSuccess, let bytes = item as? Data else { throw Problem.unavailable }
++        return try JSONDecoder().decode(OwnerLoopbackMaterial.self, from: bytes)
++    }
++
++    static func save(_ material: OwnerLoopbackMaterial) throws {
++        let bytes = try JSONEncoder().encode(material)
++        let values: [String: Any] = [
++            kSecValueData as String: bytes,
++            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
++        ]
++        let update = SecItemUpdate(attributes as CFDictionary, values as CFDictionary)
++        if update == errSecSuccess { return }
++        guard update == errSecItemNotFound else { throw Problem.unavailable }
++        let query = attributes.merging(values) { _, new in new }
++        guard SecItemAdd(query as CFDictionary, nil) == errSecSuccess else { throw Problem.unavailable }
++    }
++
++    static func remove() throws {
++        let status = SecItemDelete(attributes as CFDictionary)
++        guard status == errSecSuccess || status == errSecItemNotFound else { throw Problem.unavailable }
++    }
++}
++
++private final class OwnerOtaEventBridge: FfiOtaEventCallback {
++    private let handler: @Sendable (FfiOtaEvent) -> Void
++
++    init(_ handler: @escaping @Sendable (FfiOtaEvent) -> Void) {
++        self.handler = handler
++    }
++
++    func onEvent(event: FfiOtaEvent) {
++        handler(event)
++    }
++}
++
++private final class OwnerProbePolicy: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
++    func urlSession(
++        _ session: URLSession,
++        task: URLSessionTask,
++        willPerformHTTPRedirection response: HTTPURLResponse,
++        newRequest request: URLRequest,
++        completionHandler: @escaping (URLRequest?) -> Void
++    ) {
++        completionHandler(nil)
++    }
++}
++
++@MainActor
++final class OwnerLoopbackInstaller: ObservableObject {
++    enum Phase: Equatable {
++        case checking
++        case requested
++        case sending(sent: UInt64, total: UInt64)
++        case sentToiOS
++        case failed(String)
++    }
++
++    @Published private(set) var configuredHost: String?
++    @Published private(set) var phase: Phase?
++    var isRunning: Bool {
++        switch phase {
++        case .checking, .requested, .sending: return true
++        default: return false
++        }
++    }
++    private var generation: UInt64 = 0
++    private var handle: FfiOtaServerHandle?
++    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
++    private var startup: Task<Void, Never>?
++    private var deadline: Task<Void, Never>?
++    private var afterTransfer: Task<Void, Never>?
++
++    init() {
++        refresh()
++    }
++
++    private func refresh() {
++        configuredHost = (try? OwnerLoopbackKeychain.load())?.host
++    }
++
++    func configure(host: String, chain: Data, key: Data, core: IpatoolCore) async throws {
++        let checked = try await core.validateOwnerLoopbackTls(
++            hostname: host, certificateChain: chain, privateKey: key
++        )
++        try Task.checkCancellation()
++        try OwnerLoopbackKeychain.save(OwnerLoopbackMaterial(host: checked, certificateChain: chain, privateKey: key))
++        stop()
++        refresh()
++    }
++
++    func removeConfiguration() throws {
++        try OwnerLoopbackKeychain.remove()
++        stop()
++        refresh()
++    }
++
++    func start(download: FfiDownloadedIpa, core: IpatoolCore?) {
++        guard download.supportsLocalIosInstall, download.packageFormat == .ipa, let core = core else { return }
++        stop()
++        let identity: OwnerLoopbackMaterial
++        do {
++            guard let stored = try OwnerLoopbackKeychain.load() else {
++                refresh()
++                phase = .failed(L10n.tr("local_ota.no_setup"))
++                return
++            }
++            identity = stored
++        } catch {
++            phase = .failed(L10n.tr("local_ota.keychain_error"))
++            return
++        }
++
++        let session = generation
++        phase = .checking
++        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Local IPA transfer") { [weak self] in
++            Task { @MainActor in
++                guard let self = self, session == self.generation else { return }
++                if self.phase == .sentToiOS {
++                    self.teardown()
++                } else {
++                    self.fail(L10n.tr("local_ota.expired"))
++                }
++            }
++        }
++        deadline = Task { [weak self] in
++            do { try await Task.sleep(nanoseconds: 120_000_000_000) } catch { return }
++            guard let self = self, session == self.generation else { return }
++            self.fail(L10n.tr("local_ota.expired"))
++        }
++
++        let bridge = OwnerOtaEventBridge { [weak self] event in
++            Task { @MainActor in
++                guard let self = self, session == self.generation else { return }
++                self.receive(event)
++            }
++        }
++        startup = Task { [weak self] in
++            guard let self = self else { return }
++            do {
++                let handle = try await core.startOwnerLoopbackOta(
++                    downloadId: download.id, hostname: identity.host, certificateChain: identity.certificateChain,
++                    privateKey: identity.privateKey, listener: bridge
++                )
++                guard !Task.isCancelled, session == self.generation else {
++                    await handle.shutdown()
++                    return
++                }
++                self.handle = handle
++                let info = handle.info()
++                guard let url = URL(string: info.itmsUrl),
++                      url.scheme == "itms-services",
++                      let ping = URL(string: info.pingUrl),
++                      let nonce = info.ownerProbeNonce,
++                      ping.scheme == "https",
++                      ping.host?.lowercased() == identity.host,
++                      await Self.proveLocalTLS(ping, nonce: nonce) else {
++                    if session == self.generation { self.fail(L10n.tr("local_ota.preflight_failed")) }
++                    return
++                }
++                guard !Task.isCancelled, session == self.generation else { return }
++                self.phase = .requested
++                let opened = await UIApplication.shared.open(url)
++                if !opened, session == self.generation {
++                    self.fail(L10n.tr("local_ota.system_open_failed"))
++                }
++            } catch {
++                guard !Task.isCancelled, session == self.generation else { return }
++                self.fail(Formatters.friendlyError(error))
++            }
++        }
++    }
++
++    func stop() {
++        teardown()
++        phase = nil
++    }
++
++    private func fail(_ text: String) {
++        teardown()
++        phase = .failed(text)
++    }
++
++    private func teardown() {
++        generation &+= 1
++        startup?.cancel()
++        deadline?.cancel()
++        afterTransfer?.cancel()
++        startup = nil
++        deadline = nil
++        afterTransfer = nil
++        if let server = handle {
++            handle = nil
++            Task { await server.shutdown() }
++        }
++        if backgroundTask != .invalid {
++            UIApplication.shared.endBackgroundTask(backgroundTask)
++            backgroundTask = .invalid
++        }
++    }
++
++    private func receive(_ event: FfiOtaEvent) {
++        switch event {
++        case let .transferStarted(totalBytes):
++            phase = .sending(sent: 0, total: totalBytes)
++        case let .transferProgress(sentBytes, totalBytes, _):
++            phase = .sending(sent: sentBytes, total: totalBytes)
++        case .transferComplete:
++            phase = .sentToiOS
++            let session = generation
++            deadline?.cancel()
++            afterTransfer = Task { [weak self] in
++                do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
++                guard let self = self, session == self.generation else { return }
++                self.teardown()
++            }
++        default:
++            break
++        }
++    }
++
++    /// The nonce is not part of the URL. Receiving it via system TLS proves that
++    /// the request reached the local session, not a redirected remote endpoint.
++    private static func proveLocalTLS(_ url: URL, nonce: String) async -> Bool {
++        guard nonce.utf8.count == 32 else { return false }
++        let config = URLSessionConfiguration.ephemeral
++        config.urlCache = nil
++        config.urlCredentialStorage = nil
++        config.httpCookieStorage = nil
++        config.httpShouldSetCookies = false
++        config.timeoutIntervalForRequest = 4
++        config.timeoutIntervalForResource = 6
++        config.requestCachePolicy = .reloadIgnoringLocalCacheData
++        let session = URLSession(configuration: config, delegate: OwnerProbePolicy(), delegateQueue: nil)
++        defer { session.invalidateAndCancel() }
++        do {
++            let (bytes, response) = try await session.bytes(for: URLRequest(url: url))
++            guard let response = response as? HTTPURLResponse,
++                  response.url == url, response.statusCode == 200 else { return false }
++            var data = Data()
++            for try await byte in bytes {
++                guard data.count < 32 else { return false }
++                data.append(byte)
++            }
++            return data == Data(nonce.utf8)
++        } catch {
++            return false
++        }
++    }
++}
 diff --git a/ios/Sources/Models/TrustedOTAManifest.swift b/ios/Sources/Models/TrustedOTAManifest.swift
 new file mode 100644
 index 0000000..fdbbaa2
@@ -3086,10 +4328,32 @@ index f4b322b..030132d 100644
                  versionList = out
                  isLoadingVersions = false
 diff --git a/ios/Sources/Views/DownloadsTabView.swift b/ios/Sources/Views/DownloadsTabView.swift
-index fd57df1..9021295 100644
+index fd57df1..6de6d3c 100644
 --- a/ios/Sources/Views/DownloadsTabView.swift
 +++ b/ios/Sources/Views/DownloadsTabView.swift
-@@ -47,13 +47,6 @@ struct DownloadsTabView: View {
+@@ -5,14 +5,20 @@ struct DownloadsTabView: View {
+     @EnvironmentObject private var otaManager: OtaInstallManager
+ 
+     @State private var shareItem: ShareItem?
++    @StateObject private var ownerLoopback = OwnerLoopbackInstaller()
+ 
+     var body: some View {
+         NavigationView {
+             Group {
+-                if store.activeDownloads.isEmpty && store.completedDownloads.isEmpty && otaManager.phase == .idle {
++                if store.activeDownloads.isEmpty && store.completedDownloads.isEmpty && otaManager.phase == .idle && ownerLoopback.phase == nil {
+                     emptyView
+                 } else {
+                     List {
++                        if let phase = ownerLoopback.phase {
++                            Section(L10n.tr("local_ota.status_title")) {
++                                localInstallStatus(phase)
++                            }
++                        }
+                         if otaManager.phase != .idle {
+                             Section(L10n.tr("downloads.ota.section")) {
+                                 OtaSessionStatusCard()
+@@ -47,13 +53,10 @@ struct DownloadsTabView: View {
                                  ForEach(store.completedDownloads, id: \.id) { item in
                                      CompletedIpaRow(
                                          item: item,
@@ -3099,18 +4363,26 @@ index fd57df1..9021295 100644
 -                                        },
 -                                        onInstallTrollStore: {
 -                                            otaManager.installViaTrollStore(ipa: item, core: store.core)
--                                        },
++                                        onInstallLocal: ownerLoopback.configuredHost == nil ? nil : {
++                                            ownerLoopback.start(download: item, core: store.core)
+                                         },
++                                        localBusy: ownerLoopback.isRunning,
                                          onShare: {
                                              shareItem = ShareItem(url: URL(fileURLWithPath: item.filePath))
                                          }
-@@ -78,6 +71,17 @@ struct DownloadsTabView: View {
+@@ -78,12 +81,31 @@ struct DownloadsTabView: View {
              }
              .navigationTitle(L10n.tr("downloads.nav_title"))
              .toolbar {
+-                ToolbarItem(placement: .navigationBarTrailing) {
+-                    Button {
+-                        store.refreshDownloadsAndCache()
+-                        otaManager.refreshCapabilities()
 +                ToolbarItem(placement: .navigationBarLeading) {
 +                    NavigationLink {
 +                        SignedIPAHandoffView()
-+                    } label: {
+                     } label: {
+-                        Image(systemName: "arrow.clockwise")
 +                        HStack(spacing: 4) {
 +                            Image(systemName: "folder")
 +                            Text("IPA")
@@ -3118,10 +4390,53 @@ index fd57df1..9021295 100644
 +                    }
 +                    .accessibilityLabel(L10n.tr("handoff.title"))
 +                }
-                 ToolbarItem(placement: .navigationBarTrailing) {
-                     Button {
-                         store.refreshDownloadsAndCache()
-@@ -106,6 +110,12 @@ struct DownloadsTabView: View {
++                ToolbarItem(placement: .navigationBarTrailing) {
++                    HStack(spacing: 16) {
++                        NavigationLink {
++                            OwnerLoopbackSetupView(installer: ownerLoopback, core: store.core)
++                        } label: {
++                            Image(systemName: "lock.shield")
++                        }
++                        .accessibilityLabel(L10n.tr("local_ota.setup"))
++                        Button {
++                            store.refreshDownloadsAndCache()
++                            otaManager.refreshCapabilities()
++                        } label: {
++                            Image(systemName: "arrow.clockwise")
++                        }
+                     }
+                 }
+             }
+@@ -94,6 +116,28 @@ struct DownloadsTabView: View {
+         .navigationViewStyle(.stack)
+     }
+ 
++    @ViewBuilder
++    private func localInstallStatus(_ phase: OwnerLoopbackInstaller.Phase) -> some View {
++        switch phase {
++        case .checking:
++            ProgressView(L10n.tr("local_ota.checking"))
++        case .requested:
++            Text(L10n.tr("local_ota.requested"))
++        case let .sending(sent, total):
++            ProgressView(value: Double(sent), total: max(Double(total), 1)) {
++                Text(L10n.tr("local_ota.sending"))
++            }
++        case .sentToiOS:
++            Text(L10n.tr("local_ota.sent"))
++        case let .failed(message):
++            Text(message).foregroundColor(.red)
++        }
++        Button(L10n.tr(ownerLoopback.isRunning ? "common.cancel" : "common.close")) {
++            ownerLoopback.stop()
++        }
++        .buttonStyle(.bordered)
++    }
++
+     private var emptyView: some View {
+         VStack(spacing: 16) {
+             Image(systemName: "tray.and.arrow.down")
+@@ -106,6 +150,12 @@ struct DownloadsTabView: View {
                  .foregroundColor(.secondary)
                  .multilineTextAlignment(.center)
                  .padding(.horizontal, 32)
@@ -3134,13 +4449,15 @@ index fd57df1..9021295 100644
          }
          .frame(maxWidth: .infinity, maxHeight: .infinity)
      }
-@@ -325,12 +335,9 @@ private struct OtaSessionStatusCard: View {
+@@ -325,12 +375,11 @@ private struct OtaSessionStatusCard: View {
  
  private struct CompletedIpaRow: View {
      let item: FfiDownloadedIpa
 -    let isTrollStoreAvailable: Bool
 -    let onInstallOta: () -> Void
 -    let onInstallTrollStore: () -> Void
++    let onInstallLocal: (() -> Void)?
++    let localBusy: Bool
      let onShare: () -> Void
  
 -    private var canInstallLocally: Bool {
@@ -3148,11 +4465,20 @@ index fd57df1..9021295 100644
          item.supportsLocalIosInstall && item.packageFormat == .ipa
      }
  
-@@ -388,59 +395,30 @@ private struct CompletedIpaRow: View {
+@@ -388,59 +437,39 @@ private struct CompletedIpaRow: View {
                  }
              }
  
 -            if !canInstallLocally {
++            if isIOSPackage, let install = onInstallLocal {
++                Button(action: install) {
++                    Label(L10n.tr("local_ota.install"), systemImage: "square.and.arrow.down")
++                        .frame(maxWidth: .infinity)
++                }
++                .buttonStyle(.borderedProminent)
++                .disabled(localBusy)
++            }
++
 +            if isIOSPackage, item.appId > 0,
 +               let product = URL(string: "https://apps.apple.com/app/id\(item.appId)") {
 +                Link(destination: product) {
@@ -3226,6 +4552,177 @@ index fd57df1..9021295 100644
          }
          .padding(.vertical, 4)
      }
+diff --git a/ios/Sources/Views/OwnerLoopbackSetupView.swift b/ios/Sources/Views/OwnerLoopbackSetupView.swift
+new file mode 100644
+index 0000000..ce74967
+--- /dev/null
++++ b/ios/Sources/Views/OwnerLoopbackSetupView.swift
+@@ -0,0 +1,165 @@
++import Foundation
++import SwiftUI
++import UniformTypeIdentifiers
++
++/// Disabled until an owner explicitly imports and validates a TLS identity.
++struct OwnerLoopbackSetupView: View {
++    @ObservedObject var installer: OwnerLoopbackInstaller
++    let core: IpatoolCore?
++
++    private enum FileKind: Sendable, Equatable { case chain, key }
++    @State private var hostname = ""
++    @State private var chain: Data?
++    @State private var key: Data?
++    @State private var fileKind = FileKind.chain
++    @State private var picking = false
++    @State private var reading = false
++    @State private var configurationTask: Task<Void, Never>?
++    @State private var message: String?
++
++    var body: some View {
++        List {
++            Section {
++                if let configured = installer.configuredHost {
++                    Text(L10n.fmt("local_ota.saved_host", configured))
++                    Button(role: .destructive) {
++                        do {
++                            try installer.removeConfiguration()
++                            chain = nil
++                            key = nil
++                            message = nil
++                        } catch {
++                            message = L10n.tr("local_ota.keychain_error")
++                        }
++                    } label: {
++                        Label(L10n.tr("local_ota.remove"), systemImage: "trash")
++                    }
++                    .disabled(configurationTask != nil)
++                }
++
++                TextField(L10n.tr("local_ota.host"), text: $hostname)
++                    .textInputAutocapitalization(.never)
++                    .disableAutocorrection(true)
++                    .keyboardType(.URL)
++
++                Button {
++                    fileKind = .chain
++                    picking = true
++                } label: {
++                    Label(L10n.tr("local_ota.choose_chain"), systemImage: chain == nil ? "doc" : "checkmark.shield")
++                }
++                .disabled(reading || configurationTask != nil)
++
++                Button {
++                    fileKind = .key
++                    picking = true
++                } label: {
++                    Label(L10n.tr("local_ota.choose_key"), systemImage: key == nil ? "key" : "checkmark.shield")
++                }
++                .disabled(reading || configurationTask != nil)
++
++                Button(action: save) {
++                    Label(L10n.tr("local_ota.validate_save"), systemImage: "checkmark.shield")
++                }
++                .disabled(
++                    core == nil || key == nil || chain == nil || reading || configurationTask != nil
++                        || hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
++                )
++
++                if configurationTask != nil || reading {
++                    ProgressView(L10n.tr("local_ota.checking"))
++                }
++                if let message = message {
++                    Text(message)
++                        .font(.footnote)
++                        .foregroundColor(.secondary)
++                }
++            } footer: {
++                Text(L10n.tr("local_ota.setup_help"))
++            }
++
++            Section {
++                Text(L10n.tr("local_ota.install_help"))
++                    .font(.footnote)
++                    .foregroundColor(.secondary)
++            }
++        }
++        .listStyle(.insetGrouped)
++        .navigationTitle(L10n.tr("local_ota.setup"))
++        .navigationBarTitleDisplayMode(.inline)
++        .onAppear {
++            if hostname.isEmpty { hostname = installer.configuredHost ?? "" }
++        }
++        .onDisappear {
++            configurationTask?.cancel()
++            configurationTask = nil
++            chain = nil
++            key = nil
++        }
++        .fileImporter(isPresented: $picking, allowedContentTypes: [.data, .plainText]) { result in
++            if case let .success(url) = result { importFile(url, kind: fileKind) }
++        }
++    }
++
++    private func importFile(_ url: URL, kind: FileKind) {
++        reading = true
++        message = nil
++        Task { @MainActor in
++            defer { reading = false }
++            do {
++                let bytes = try await Task.detached(priority: .userInitiated) {
++                    try Self.readPEM(url, limit: kind == .chain ? 96 * 1024 : 16 * 1024)
++                }.value
++                if kind == .chain { chain = bytes } else { key = bytes }
++            } catch {
++                message = L10n.tr("local_ota.pem_read_error")
++            }
++        }
++    }
++
++    private func save() {
++        guard let core = core, let chain = chain, let key = key else { return }
++        let host = hostname
++        message = nil
++        configurationTask = Task { @MainActor in
++            defer { if !Task.isCancelled { configurationTask = nil } }
++            do {
++                try await installer.configure(host: host, chain: chain, key: key, core: core)
++                guard !Task.isCancelled else { return }
++                self.chain = nil
++                self.key = nil
++                message = L10n.tr("local_ota.setup_ready")
++            } catch {
++                guard !Task.isCancelled else { return }
++                message = error is FfiError
++                    ? Formatters.friendlyError(error)
++                    : L10n.tr("local_ota.keychain_error")
++            }
++        }
++    }
++
++    private enum ReadError: Error { case invalidPEM }
++
++    private nonisolated static func readPEM(_ url: URL, limit: Int) throws -> Data {
++        guard url.isFileURL else { throw ReadError.invalidPEM }
++        let scoped = url.startAccessingSecurityScopedResource()
++        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
++        var result: Result<Data, Error> = .failure(ReadError.invalidPEM)
++        var coordinationError: NSError?
++        NSFileCoordinator(filePresenter: nil).coordinate(
++            readingItemAt: url, options: [], error: &coordinationError
++        ) { localURL in
++            result = Result {
++                let values = try localURL.resourceValues(forKeys: [.isRegularFileKey])
++                guard values.isRegularFile == true else { throw ReadError.invalidPEM }
++                let handle = try FileHandle(forReadingFrom: localURL)
++                defer { try? handle.close() }
++                guard let data = try handle.read(upToCount: limit + 1),
++                      !data.isEmpty, data.count <= limit else { throw ReadError.invalidPEM }
++                return data
++            }
++        }
++        if let error = coordinationError { throw error }
++        return try result.get()
++    }
++}
 diff --git a/ios/Sources/Views/SearchTabView.swift b/ios/Sources/Views/SearchTabView.swift
 index 012b07c..6f447d3 100644
 --- a/ios/Sources/Views/SearchTabView.swift

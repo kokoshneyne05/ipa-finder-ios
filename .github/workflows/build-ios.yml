@@ -1,11 +1,11 @@
-name: Build IPA Finder
+name: Build IPA Finder local HTTPS prototype
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [prototype/local-https-ota]
     paths: ['ipa-finder.patch', '.github/workflows/build-ios.yml', 'tests/ota_manifest_tests.swift']
 concurrency:
-  group: ipa-finder-ios
+  group: ipa-finder-local-https-prototype
   cancel-in-progress: true
 permissions:
   contents: read
@@ -34,6 +34,8 @@ jobs:
           test -s upstream/crates/ipatool-core/src/api/purchases.rs
           test -s upstream/ios/Sources/Views/SigningAssetsSection.swift
           test -s upstream/ios/Sources/Views/SignedIPAHandoffView.swift
+          test -s upstream/ios/Sources/Models/OwnerLoopbackInstaller.swift
+          test -s upstream/crates/ipatool-core/src/ota/owner_tls.rs
       - name: Prepare tools
         run: |
           rustup target add aarch64-apple-ios
