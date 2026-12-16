@@ -2233,7 +2233,7 @@ index 11d63f8..1958617 100644
          }
      }
 diff --git a/ios/Resources/en.lproj/Localizable.strings b/ios/Resources/en.lproj/Localizable.strings
-index af71b9a..f6d576b 100644
+index af71b9a..71b9d0e 100644
 --- a/ios/Resources/en.lproj/Localizable.strings
 +++ b/ios/Resources/en.lproj/Localizable.strings
 @@ -55,7 +55,7 @@
@@ -2287,7 +2287,7 @@ index af71b9a..f6d576b 100644
  "detail.export_only_notice" = "%@ packages are saved locally for AirDrop or Files export to your %@ device.";
  "detail.versions.title" = "Version History & Downgrade";
  "detail.versions.load_button" = "Fetch Versions";
-@@ -145,7 +162,20 @@
+@@ -145,7 +162,36 @@
  "downloads.completed.section_packages" = "Ready Packages (%@)";
  "downloads.completed.empty_row" = "No downloaded packages yet";
  "downloads.empty.title" = "No Downloads Yet";
@@ -2297,7 +2297,23 @@ index af71b9a..f6d576b 100644
 +"handoff.choose" = "Choose an IPA from Files";
 +"handoff.reading" = "Reading file…";
 +"handoff.share" = "Share IPA / AirDrop";
-+"handoff.scope" = "Choose your own signed .ipa. IPA Finder shares the original file. It does not verify the signature, sign the app or install it on the Home Screen.";
++"handoff.scope" = "Your local IPA is shared without changes. This does not sign it or install it. For a hosted signed IPA, use OTA below.";
++"handoff.ota.title" = "Install a signed IPA over the air";
++"handoff.ota.placeholder" = "https://…/manifest.plist";
++"handoff.ota.input_help" = "Paste the exact HTTPS manifest URL or an install link, for example from iosapps.vercel.app. A website homepage or a direct IPA URL is not a manifest.";
++"handoff.ota.check" = "Check manifest";
++"handoff.ota.checking" = "Reading manifest…";
++"handoff.ota.manifest_host" = "Manifest: %@";
++"handoff.ota.package_host" = "IPA download: %@";
++"handoff.ota.install" = "Install via iOS";
++"handoff.ota.share" = "Share install link";
++"handoff.ota.requested" = "Install request sent to iOS. Confirm the system prompt. IPA Finder cannot see whether installation finishes.";
++"handoff.ota.open_failed" = "iOS did not open the request. Open the Install button on your hosting page in Safari instead.";
++"handoff.ota.scope" = "The signed Ad Hoc IPA must already be on a private HTTPS host you trust, with a matching manifest and a profile for this iPhone. The app reads only the manifest; iOS downloads and verifies the hosted IPA, not your local file. Share links only with your intended testers.";
++"handoff.ota.bad_url" = "Enter a trusted HTTPS manifest address or a valid itms-services install link.";
++"handoff.ota.too_large" = "The manifest is larger than 64 KB. Check that the link points to a manifest, not an IPA.";
++"handoff.ota.bad_manifest" = "Expected an XML plist describing one app with one HTTPS IPA download.";
++"handoff.ota.unreachable" = "Could not read the manifest. Use its direct HTTPS address with a trusted certificate. Redirects and login prompts are not supported.";
 +"handoff.device" = "Install on a registered device";
 +"handoff.device_help" = "AirDrop the IPA to your Mac. Connect your iPhone and use Device Hub or Apple Configurator. The provisioning profile must include your device.";
 +"handoff.guide" = "Apple installation guide";
@@ -2310,7 +2326,7 @@ index af71b9a..f6d576b 100644
  "downloads.row.install_disabled" = "Install Unavailable";
  "downloads.row.export" = "Export";
 diff --git a/ios/Resources/zh-Hans.lproj/Localizable.strings b/ios/Resources/zh-Hans.lproj/Localizable.strings
-index 7e080c4..826e8fc 100644
+index 7e080c4..a860b95 100644
 --- a/ios/Resources/zh-Hans.lproj/Localizable.strings
 +++ b/ios/Resources/zh-Hans.lproj/Localizable.strings
 @@ -55,7 +55,7 @@
@@ -2355,7 +2371,7 @@ index 7e080c4..826e8fc 100644
  "detail.export_only_notice" = "%@ 应用包下载后将保存在本机，可通过隔空投送（AirDrop）或「文件」导出到 %@ 设备使用。";
  "detail.versions.title" = "历史版本与降级";
  "detail.versions.load_button" = "查询历史版本";
-@@ -145,7 +162,20 @@
+@@ -145,7 +162,36 @@
  "downloads.completed.section_packages" = "已就绪安装包 (%@)";
  "downloads.completed.empty_row" = "暂无已下载的应用包";
  "downloads.empty.title" = "暂无下载任务";
@@ -2365,7 +2381,23 @@ index 7e080c4..826e8fc 100644
 +"handoff.choose" = "从“文件”中选择 IPA";
 +"handoff.reading" = "正在读取文件…";
 +"handoff.share" = "分享 IPA / 隔空投送";
-+"handoff.scope" = "请选择你自己签名的 .ipa。IPA Finder 仅分享原文件，不验证签名、重新签名或将应用安装到主屏幕。";
++"handoff.scope" = "分享本地 IPA 时不会修改文件，也不会签名或安装应用。若已托管签名的 IPA，可使用下方的 OTA 安装。";
++"handoff.ota.title" = "通过 OTA 安装已签名的 IPA";
++"handoff.ota.placeholder" = "https://…/manifest.plist";
++"handoff.ota.input_help" = "粘贴准确的 HTTPS 清单地址或安装链接，例如 iosapps.vercel.app 生成的链接。网站首页与 IPA 直链不是清单。";
++"handoff.ota.check" = "检查清单";
++"handoff.ota.checking" = "正在读取清单…";
++"handoff.ota.manifest_host" = "清单：%@";
++"handoff.ota.package_host" = "IPA 下载：%@";
++"handoff.ota.install" = "通过 iOS 安装";
++"handoff.ota.share" = "分享安装链接";
++"handoff.ota.requested" = "已向 iOS 发送安装请求。请在系统提示中确认，IPA Finder 无法得知是否安装完成。";
++"handoff.ota.open_failed" = "iOS 未打开该请求。请在 Safari 中打开托管页面并点击“安装”。";
++"handoff.ota.scope" = "请先将包含本机权限的 Ad Hoc 签名 IPA 及清单放在可信的私有 HTTPS 站点。此处只读取清单；iOS 下载托管的 IPA 而非本地文件，并验证签名。仅与预期的测试人员分享链接。";
++"handoff.ota.bad_url" = "请输入可信的 HTTPS 清单地址或有效的 itms-services 安装链接。";
++"handoff.ota.too_large" = "清单超过 64 KB。请确认链接指向清单而不是 IPA。";
++"handoff.ota.bad_manifest" = "需要包含一个应用和一个 HTTPS IPA 下载地址的 XML plist。";
++"handoff.ota.unreachable" = "无法读取清单。请使用证书可信的 HTTPS 直接地址，不支持重定向或登录提示。";
 +"handoff.device" = "安装到已注册的设备";
 +"handoff.device_help" = "通过隔空投送将 IPA 发送到 Mac。连接 iPhone，使用 Device Hub 或 Apple Configurator 安装。描述文件必须包含你的设备。";
 +"handoff.guide" = "Apple 安装指南";
@@ -2493,6 +2525,235 @@ index 40f4ec4..8970e2b 100644
              cancelToken: token,
              stageText: L10n.tr("download.stage.initializing"),
              receivedBytes: 0,
+diff --git a/ios/Sources/Models/TrustedOTAManifest.swift b/ios/Sources/Models/TrustedOTAManifest.swift
+new file mode 100644
+index 0000000..fdbbaa2
+--- /dev/null
++++ b/ios/Sources/Models/TrustedOTAManifest.swift
+@@ -0,0 +1,223 @@
++import Foundation
++
++/// A structural preview of one hosted installation manifest. iOS, not this
++/// preview, verifies the downloaded code signature and device provisioning.
++struct TrustedOTAManifest: Equatable, Sendable {
++    enum Problem: Error {
++        case invalidURL
++        case unreachable
++        case tooLarge
++        case invalidManifest
++    }
++
++    let installURL: URL
++    let manifestHost: String
++    let packageHost: String
++    let title: String
++    let bundleIdentifier: String
++
++    private static let maximumURLBytes = 8_192
++    private static let maximumManifestBytes = 65_536
++
++    static func manifestURL(from input: String) throws -> URL {
++        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard let components = checkedComponents(value, maximumBytes: maximumURLBytes * 3 + 64) else {
++            throw Problem.invalidURL
++        }
++        let manifestInput: String
++        if components.scheme?.lowercased() == "itms-services" {
++            guard components.host?.isEmpty ?? true,
++                  components.port == nil,
++                  components.path.isEmpty,
++                  let items = components.queryItems,
++                  items.count == 2,
++                  items.first(where: { $0.name == "action" })?.value == "download-manifest",
++                  let url = items.first(where: { $0.name == "url" })?.value else {
++                throw Problem.invalidURL
++            }
++            manifestInput = url
++        } else {
++            manifestInput = value
++        }
++        guard let url = trustedHTTPSURL(manifestInput),
++              url.pathExtension.lowercased() != "ipa" else {
++            throw Problem.invalidURL
++        }
++        return url
++    }
++
++    /// Rebuild the custom scheme rather than handing a pasted URL to iOS.
++    /// Escape all reserved characters so a signed or nested query survives
++    /// a single decoding without becoming top-level installer parameters.
++    static func installerURL(for manifestURL: URL) throws -> URL {
++        let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
++        guard trustedHTTPSURL(manifestURL.absoluteString) != nil,
++              let encoded = manifestURL.absoluteString.addingPercentEncoding(withAllowedCharacters: unreserved),
++              let url = URL(string: "itms-services://?action=download-manifest&url=\(encoded)") else {
++            throw Problem.invalidURL
++        }
++        return url
++    }
++
++    static func preview(_ data: Data, from source: URL) throws -> Self {
++        guard data.count <= maximumManifestBytes else { throw Problem.tooLarge }
++        // Standard manifests use XML. Don't pass entity definitions to a parser.
++        guard let xml = String(data: data, encoding: .utf8),
++              xml.range(of: "<!ENTITY", options: .caseInsensitive) == nil else {
++            throw Problem.invalidManifest
++        }
++        var format = PropertyListSerialization.PropertyListFormat.xml
++        guard let plist = (try? PropertyListSerialization.propertyList(from: data, options: [], format: &format)) as? [String: Any],
++              format == .xml,
++              let items = plist["items"] as? [[String: Any]], items.count == 1,
++              let item = items.first,
++              let metadata = item["metadata"] as? [String: Any],
++              metadata["kind"] as? String == "software",
++              let identifier = metadata["bundle-identifier"] as? String,
++              identifier.utf8.count <= 255,
++              identifier.range(of: #"\A[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\z"#, options: .regularExpression) != nil,
++              let rawTitle = metadata["title"] as? String,
++              let assets = item["assets"] as? [[String: Any]],
++              !assets.isEmpty,
++              assets.allSatisfy({ asset in
++                  guard let rawURL = asset["url"] as? String else { return false }
++                  return trustedHTTPSURL(rawURL) != nil
++              }) else {
++            throw Problem.invalidManifest
++        }
++        let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
++        let packages = assets.filter { $0["kind"] as? String == "software-package" }
++        guard !title.isEmpty,
++              packages.count == 1,
++              let packageURL = packages.first?["url"] as? String,
++              let packageHost = trustedHTTPSURL(packageURL)?.host,
++              let manifestHost = source.host else {
++            throw Problem.invalidManifest
++        }
++        return Self(
++            installURL: try installerURL(for: source),
++            manifestHost: manifestHost,
++            packageHost: packageHost,
++            title: String(title.prefix(160)),
++            bundleIdentifier: identifier
++        )
++    }
++
++    private static func checkedComponents(_ value: String, maximumBytes: Int = maximumURLBytes) -> URLComponents? {
++        let rejected = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
++        guard !value.isEmpty,
++              value.utf8.count <= maximumBytes,
++              value.rangeOfCharacter(from: rejected) == nil,
++              !value.contains("\\"),
++              let components = URLComponents(string: value),
++              components.user == nil, components.password == nil,
++              components.fragment == nil else {
++            return nil
++        }
++        return components
++    }
++
++    private static func trustedHTTPSURL(_ value: String) -> URL? {
++        guard let components = checkedComponents(value),
++              components.scheme?.lowercased() == "https",
++              components.port.map({ (1...65_535).contains($0) }) ?? true,
++              let encodedHost = components.percentEncodedHost, !encodedHost.contains("%"),
++              let host = components.host?.lowercased(),
++              host.utf8.count <= 253,
++              !host.hasSuffix(".local"),
++              !host.hasSuffix(".localhost") else {
++            return nil
++        }
++        // Require a DNS hostname, not a local name, raw IP or an escaped host
++        // masquerading as an authority. User-controlled tailnet domains work.
++        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
++        let alphanumeric = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789")
++        let safe = alphanumeric.union(CharacterSet(charactersIn: "-"))
++        guard labels.count >= 2,
++              labels.allSatisfy({
++                  !$0.isEmpty && $0.utf8.count <= 63 &&
++                  $0.first != "-" && $0.last != "-" &&
++                  $0.unicodeScalars.allSatisfy(safe.contains)
++              }),
++              let topLevel = labels.last?.unicodeScalars.first,
++              (97...122).contains(topLevel.value) else {
++            return nil
++        }
++        return components.url
++    }
++}
++
++#if !os(Linux)
++extension TrustedOTAManifest {
++    /// A one-shot GET for the user-provided manifest only. No cookie, credentials,
++    /// redirects, package request, or override of Apple's normal TLS validation.
++    static func check(_ input: String) async throws -> Self {
++        let source = try manifestURL(from: input)
++        let config = URLSessionConfiguration.ephemeral
++        config.urlCache = nil
++        config.urlCredentialStorage = nil
++        config.httpCookieStorage = nil
++        config.httpShouldSetCookies = false
++        config.requestCachePolicy = .reloadIgnoringLocalCacheData
++        config.timeoutIntervalForRequest = 12
++        config.timeoutIntervalForResource = 20
++        let session = URLSession(configuration: config, delegate: ManifestRequestPolicy(), delegateQueue: nil)
++        defer { session.invalidateAndCancel() }
++
++        var request = URLRequest(url: source)
++        request.setValue("application/xml, text/xml, application/x-plist", forHTTPHeaderField: "Accept")
++        let (bytes, response) = try await session.bytes(for: request)
++        guard let http = response as? HTTPURLResponse,
++              http.statusCode == 200,
++              http.url == source else {
++            throw Problem.unreachable
++        }
++        guard http.expectedContentLength <= Int64(maximumManifestBytes) else {
++            throw Problem.tooLarge
++        }
++        var data = Data()
++        for try await byte in bytes {
++            guard data.count < maximumManifestBytes else { throw Problem.tooLarge }
++            data.append(byte)
++        }
++        return try preview(data, from: source)
++    }
++}
++
++private final class ManifestRequestPolicy: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
++    func urlSession(
++        _ session: URLSession,
++        task: URLSessionTask,
++        willPerformHTTPRedirection response: HTTPURLResponse,
++        newRequest request: URLRequest,
++        completionHandler: @escaping (URLRequest?) -> Void
++    ) {
++        completionHandler(nil)
++    }
++
++    func urlSession(
++        _ session: URLSession,
++        didReceive challenge: URLAuthenticationChallenge,
++        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
++    ) {
++        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust {
++            completionHandler(.performDefaultHandling, nil)
++        } else {
++            completionHandler(.cancelAuthenticationChallenge, nil)
++        }
++    }
++
++    func urlSession(
++        _ session: URLSession,
++        task: URLSessionTask,
++        didReceive challenge: URLAuthenticationChallenge,
++        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
++    ) {
++        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust {
++            completionHandler(.performDefaultHandling, nil)
++        } else {
++            completionHandler(.cancelAuthenticationChallenge, nil)
++        }
++    }
++}
++#endif
 diff --git a/ios/Sources/Views/AccountTabView.swift b/ios/Sources/Views/AccountTabView.swift
 index 45004d1..232dbf4 100644
 --- a/ios/Sources/Views/AccountTabView.swift
@@ -2797,10 +3058,10 @@ index 012b07c..e190d4f 100644
                  }
 diff --git a/ios/Sources/Views/SignedIPAHandoffView.swift b/ios/Sources/Views/SignedIPAHandoffView.swift
 new file mode 100644
-index 0000000..75dbc51
+index 0000000..1c8228f
 --- /dev/null
 +++ b/ios/Sources/Views/SignedIPAHandoffView.swift
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,276 @@
 +import Foundation
 +import SwiftUI
 +import UniformTypeIdentifiers
@@ -2808,9 +3069,15 @@ index 0000000..75dbc51
 +/// Give a user-selected file to an app the user chooses. This does not sign it,
 +/// install a profile, upload the archive, or claim a successful installation.
 +struct SignedIPAHandoffView: View {
++    @Environment(\.openURL) private var openURL
++    @State private var manifestInput = ""
++    @State private var manifestTask: Task<Void, Never>?
++    @State private var otaManifest: TrustedOTAManifest?
++    @State private var otaNotice: String?
++
 +    @State private var choosing = false
 +    @State private var reading = false
-+    @State private var sharing = false
++    @State private var shareItem: ShareItem?
 +    @State private var package: SelectedIPA?
 +    @State private var failure: String?
 +
@@ -2837,7 +3104,7 @@ index 0000000..75dbc51
 +                            .foregroundColor(.secondary)
 +                    }
 +                    Button {
-+                        sharing = true
++                        shareItem = ShareItem(url: package.url)
 +                    } label: {
 +                        Label(L10n.tr("handoff.share"), systemImage: "square.and.arrow.up")
 +                            .frame(maxWidth: .infinity)
@@ -2850,6 +3117,8 @@ index 0000000..75dbc51
 +            } footer: {
 +                Text(L10n.tr("handoff.scope"))
 +            }
++
++            otaSection
 +
 +            Section(L10n.tr("handoff.device")) {
 +                Text(L10n.tr("handoff.device_help"))
@@ -2879,9 +3148,108 @@ index 0000000..75dbc51
 +                }
 +            }
 +        }
-+        .sheet(isPresented: $sharing) {
-+            if let package = package {
-+                ActivityShareSheet(items: [package.url])
++        .sheet(item: $shareItem) { item in
++            ActivityShareSheet(items: [item.url])
++        }
++        .onDisappear {
++            manifestTask?.cancel()
++            manifestTask = nil
++        }
++    }
++
++    private var otaSection: some View {
++        Section {
++            TextField(L10n.tr("handoff.ota.placeholder"), text: $manifestInput)
++                .textInputAutocapitalization(.never)
++                .disableAutocorrection(true)
++                .keyboardType(.URL)
++                .onChange(of: manifestInput) { _ in
++                    manifestTask?.cancel()
++                    manifestTask = nil
++                    otaManifest = nil
++                    otaNotice = nil
++                }
++
++            Text(L10n.tr("handoff.ota.input_help"))
++                .font(.caption)
++                .foregroundColor(.secondary)
++
++            Button(action: checkManifest) {
++                Label(L10n.tr("handoff.ota.check"), systemImage: "checkmark.shield")
++            }
++            .disabled(manifestTask != nil || manifestInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
++            if manifestTask != nil {
++                ProgressView(L10n.tr("handoff.ota.checking"))
++            }
++
++            if let manifest = otaManifest {
++                VStack(alignment: .leading, spacing: 5) {
++                    Text(verbatim: manifest.title)
++                        .font(.headline)
++                    Text(verbatim: manifest.bundleIdentifier)
++                        .font(.caption.monospaced())
++                        .textSelection(.enabled)
++                    Text(L10n.fmt("handoff.ota.manifest_host", manifest.manifestHost))
++                        .font(.caption)
++                    Text(L10n.fmt("handoff.ota.package_host", manifest.packageHost))
++                        .font(.caption)
++                }
++                Button {
++                    openURL(manifest.installURL) { accepted in
++                        Task { @MainActor in
++                            guard otaManifest == manifest else { return }
++                            otaNotice = L10n.tr(accepted ? "handoff.ota.requested" : "handoff.ota.open_failed")
++                        }
++                    }
++                } label: {
++                    Label(L10n.tr("handoff.ota.install"), systemImage: "arrow.down.app")
++                        .frame(maxWidth: .infinity)
++                }
++                .buttonStyle(.borderedProminent)
++                Button {
++                    shareItem = ShareItem(url: manifest.installURL)
++                } label: {
++                    Label(L10n.tr("handoff.ota.share"), systemImage: "square.and.arrow.up")
++                }
++                .buttonStyle(.bordered)
++            }
++
++            if let notice = otaNotice {
++                Text(notice)
++                    .font(.footnote)
++                    .foregroundColor(.secondary)
++            }
++        } header: {
++            Text(L10n.tr("handoff.ota.title"))
++        } footer: {
++            Text(L10n.tr("handoff.ota.scope"))
++        }
++    }
++
++    private func checkManifest() {
++        let input = manifestInput
++        otaManifest = nil
++        otaNotice = nil
++        manifestTask = Task { @MainActor in
++            defer {
++                if !Task.isCancelled && manifestInput == input {
++                    manifestTask = nil
++                }
++            }
++            do {
++                let manifest = try await TrustedOTAManifest.check(input)
++                guard !Task.isCancelled, manifestInput == input else { return }
++                otaManifest = manifest
++            } catch {
++                guard !Task.isCancelled, manifestInput == input else { return }
++                let key: String
++                switch error as? TrustedOTAManifest.Problem {
++                case .invalidURL: key = "handoff.ota.bad_url"
++                case .tooLarge: key = "handoff.ota.too_large"
++                case .invalidManifest: key = "handoff.ota.bad_manifest"
++                case .unreachable, nil: key = "handoff.ota.unreachable"
++                }
++                otaNotice = L10n.tr(key)
 +            }
 +        }
 +    }

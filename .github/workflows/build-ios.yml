@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['ipa-finder.patch', '.github/workflows/build-ios.yml']
+    paths: ['ipa-finder.patch', '.github/workflows/build-ios.yml', 'tests/ota_manifest_tests.swift']
 concurrency:
   group: ipa-finder-ios
   cancel-in-progress: true
@@ -39,6 +39,11 @@ jobs:
           rustup target add aarch64-apple-ios
           brew list cmake >/dev/null 2>&1 || brew install cmake
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - name: Test OTA manifest and URL validation
+        run: |
+          set -euo pipefail
+          swiftc upstream/ios/Sources/Models/TrustedOTAManifest.swift tests/ota_manifest_tests.swift -o "$RUNNER_TEMP/ipa-finder-ota-tests"
+          "$RUNNER_TEMP/ipa-finder-ota-tests"
       - name: Build and verify signed-for-sideload arm64 archive
         working-directory: upstream
         run: |

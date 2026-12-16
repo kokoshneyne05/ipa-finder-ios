@@ -16,3 +16,5 @@ The GitHub Actions workflow publishes a downloadable build artifact for this pub
 - **Account → Apple Signing Components** checks the local cache without a network request and can manually fetch or restore the pinned set from Apple’s HTTPS servers. The proprietary components are not distributed with the IPA or repository. A newer pinned set requires a new IPA Finder build.
 
 This app is not affiliated with Apple. [Upstream ipatool-rs license and source](https://github.com/Kosthi/ipatool-rs/tree/v0.4.0) · [Unicorn corresponding source](https://github.com/unicorn-engine/unicorn/tree/2.1.4).
+
+**OTA for already signed IPAs:** in **Downloads → My IPA → OTA**, paste your trusted HTTPS installation manifest or an `itms-services` link, check the manifest, then choose **Install via iOS** or **Share install link**. Our check previews the manifest only, not the signature. iOS checks the IPA's original signature and device provisioning during installation. The IPA and manifest need to be on a trusted HTTPS host; the Finder does not upload, sign, repackage, or publish them. Only share installation URLs with intended recipients.
