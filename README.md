@@ -11,7 +11,7 @@ The GitHub Actions workflow publishes a downloadable build artifact for this pub
 
 ## IPA Finder update
 
-- Search by numeric App Store ID can consult the signed-in account’s purchase history when the public listing is missing. A purchase-history entry does not guarantee Apple still offers the file. The ordinary Apple download and authorization checks still apply; account history is not exported or saved to disk.
+- Search accepts a numeric App Store ID, id-prefixed value, or official Apple link. On iPhone and iPad, if the public listing and purchase history do not resolve it, Finder checks the exact ID directly with Apple using the signed-in account’s redownload access, without buying or downloading an IPA during search. A purchase-history entry does not guarantee Apple still offers the file. The ordinary Apple download and authorization checks still apply; account history is not exported or saved to disk.
 - **Downloads → My IPA** selects a local IPA for the iOS share sheet. It does not sign it or install it system-wide. A suitably signed build for your registered device can be installed from a Mac using [Apple Device Hub or Apple Configurator](https://developer.apple.com/documentation/xcode/distributing-apps-to-your-development-devices). LiveContainer can import compatible packages separately.
 - **Account → Apple Signing Components** checks the local cache without a network request and can manually fetch or restore the pinned set from Apple’s HTTPS servers. The proprietary components are not distributed with the IPA or repository. A newer pinned set requires a new IPA Finder build.
 

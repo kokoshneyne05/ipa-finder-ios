@@ -116,6 +116,87 @@ index c387337..87ffd0e 100644
  
  pub async fn login(
      client: &AppleClient,
+diff --git a/crates/ipatool-core/src/api/download.rs b/crates/ipatool-core/src/api/download.rs
+index 5786f8f..ae2f123 100644
+--- a/crates/ipatool-core/src/api/download.rs
++++ b/crates/ipatool-core/src/api/download.rs
+@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
+ use crate::client::AppleClient;
+ use crate::error::{ClientError, StoreError};
+ use crate::model::{Account, PackageFormat, Platform};
++use crate::model::app::{App, UNKNOWN_PRICE};
+ 
+ const SAFARI_STOREFRONT_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
+ const COMMERCE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+@@ -27,6 +28,35 @@ pub struct DownloadItem {
+ }
+ 
+ impl DownloadItem {
++    /// Display only metadata returned by Apple for this account-authorized request.
++    /// The signed URL and package data stay internal to the normal download path.
++    pub fn to_redownload_app(&self, requested_id: i64) -> Result<App, ClientError> {
++        if let Some(reported_id) = metadata_string(&self.metadata, &["itemId", "adamId"])
++            .and_then(|id| id.parse::<i64>().ok())
++            && reported_id != requested_id
++        {
++            return Err(ClientError::UnexpectedResponse(
++                "Apple returned metadata for a different App Store ID".into(),
++            ));
++        }
++        let bundle_id = metadata_string(
++            &self.metadata, &["softwareVersionBundleId", "bundleIdentifier"]
++        )
++        .unwrap_or_default();
++        let name = metadata_string(&self.metadata, &["itemName", "bundleDisplayName"])
++            .or_else(|| (!bundle_id.is_empty()).then(|| bundle_id.clone()))
++            .unwrap_or_else(|| format!("App Store ID {requested_id}"));
++        let version = metadata_string(&self.metadata, &["bundleShortVersionString"]);
++        Ok(App {
++            id: requested_id,
++            bundle_id,
++            name,
++            version,
++            price: UNKNOWN_PRICE,
++            extra: HashMap::new(),
++        })
++    }
++
+     pub fn latest_external_version_id(&self) -> Option<String> {
+         metadata_string(
+             &self.metadata,
+@@ -1858,6 +1888,32 @@ mod tests {
+         plist::Value::Dictionary(item)
+     }
+ 
++    #[test]
++    fn redownload_metadata_is_minimal_and_cannot_relabel_another_app() {
++        let mut item = DownloadItem {
++            url: "https://example.invalid/account-authorized.ipa".into(),
++            sinfs: Vec::new(),
++            metadata: HashMap::from([
++                ("itemId".into(), plist::Value::Integer(123_i64.into())),
++                ("itemName".into(), plist::Value::String("Example".into())),
++                ("softwareVersionBundleId".into(), plist::Value::String("com.example.app".into())),
++                ("bundleShortVersionString".into(), plist::Value::String("1.2".into())),
++            ]),
++        };
++        let app = item.to_redownload_app(123).unwrap();
++        assert_eq!(app.id, 123);
++        assert_eq!(app.name, "Example");
++        assert_eq!(app.bundle_id, "com.example.app");
++        assert_eq!(app.version.as_deref(), Some("1.2"));
++        assert_eq!(app.price, UNKNOWN_PRICE);
++        assert!(app.extra.is_empty());
++        assert!(item.to_redownload_app(456).is_err());
++        item.metadata.clear();
++        let minimal = item.to_redownload_app(123).unwrap();
++        assert_eq!(minimal.name, "App Store ID 123");
++        assert!(minimal.bundle_id.is_empty());
++    }
++
+     #[test]
+     fn download_item_wins_over_license_already_exists_marker() {
+         let mut dict = HashMap::new();
 diff --git a/crates/ipatool-core/src/api/mod.rs b/crates/ipatool-core/src/api/mod.rs
 index 978e52c..4fc3fd6 100644
 --- a/crates/ipatool-core/src/api/mod.rs
@@ -130,10 +211,10 @@ index 978e52c..4fc3fd6 100644
  pub mod versions;
 diff --git a/crates/ipatool-core/src/api/purchases.rs b/crates/ipatool-core/src/api/purchases.rs
 new file mode 100644
-index 0000000..9c98b36
+index 0000000..f74ff47
 --- /dev/null
 +++ b/crates/ipatool-core/src/api/purchases.rs
-@@ -0,0 +1,1347 @@
+@@ -0,0 +1,1351 @@
 +//! Apple App Store purchased / owned apps history (`MZPurchaseDaap` / DMAP).
 +//!
 +//! Queries Apple's cloud purchase-history DAAP service across both the mobile
@@ -320,7 +401,8 @@ index 0000000..9c98b36
 +) -> Option<PurchasedApp> {
 +    apps.into_iter().find(|app| {
 +        app.id == id
-+            && !app.bundle_id.trim().is_empty()
++            // Some older records omit the bundle ID; the existing download path
++            // resolves it from Apple's download metadata. Never guess another ID.
 +            // Older records can omit platform flags; let Apple check the requested binary.
 +            && (app.platforms.is_empty() || app.supports_platform(platform))
 +    })
@@ -1343,7 +1425,10 @@ index 0000000..9c98b36
 +        let legacy = PurchasedApp { platforms: vec![], ..app.clone() };
 +        assert_eq!(select_purchased_id(vec![legacy.clone()], 9001, Platform::IPhone), Some(legacy));
 +        let incomplete = PurchasedApp { bundle_id: String::new(), ..app };
-+        assert_eq!(select_purchased_id(vec![incomplete], 9001, Platform::IPhone), None);
++        assert_eq!(
++            select_purchased_id(vec![incomplete.clone()], 9001, Platform::IPhone),
++            Some(incomplete)
++        );
 +    }
 +
 +    #[tokio::test]
@@ -1850,10 +1935,18 @@ index 0000000..c4ebc20
 +    }
 +}
 diff --git a/crates/ipatool-ffi/src/lib.rs b/crates/ipatool-ffi/src/lib.rs
-index 87ce3b2..48d1401 100644
+index 87ce3b2..971b642 100644
 --- a/crates/ipatool-ffi/src/lib.rs
 +++ b/crates/ipatool-ffi/src/lib.rs
-@@ -24,6 +24,7 @@ use ipatool_core::model::storefront::{STOREFRONTS, country_code_from_store_front
+@@ -3,6 +3,7 @@ mod records;
+ pub mod types;
+ 
+ use std::collections::HashMap;
++use std::future::Future;
+ use std::net::{IpAddr, Ipv4Addr};
+ use std::path::{Path, PathBuf};
+ use std::sync::{Arc, Mutex, OnceLock, RwLock};
+@@ -24,6 +25,7 @@ use ipatool_core::model::storefront::{STOREFRONTS, country_code_from_store_front
  use ipatool_core::model::{Account, PackageFormat, Platform};
  use ipatool_core::ota::{OtaCa, OtaServer, OtaServerConfig};
  use ipatool_core::sap::{self, ActionSigner};
@@ -1861,7 +1954,7 @@ index 87ce3b2..48d1401 100644
  
  pub use error::FfiError;
  use records::{DownloadRegistry, now_unix};
-@@ -33,6 +34,7 @@ pub use types::{
+@@ -33,6 +35,7 @@ pub use types::{
      FfiPackageFormat, FfiPlatform, FfiStorefront, FfiVersionEntry, FfiVersionList,
      FfiVersionMetadata,
  };
@@ -1869,7 +1962,7 @@ index 87ce3b2..48d1401 100644
  
  uniffi::setup_scaffolding!();
  
-@@ -140,6 +142,8 @@ pub struct IpatoolCore {
+@@ -140,6 +143,8 @@ pub struct IpatoolCore {
      pending_sap: Mutex<Option<PendingSapSession>>,
      /// Held while re-authenticating, so concurrent requests renew the session only once.
      reauth_lock: tokio::sync::Mutex<()>,
@@ -1878,7 +1971,7 @@ index 87ce3b2..48d1401 100644
      registry: Mutex<DownloadRegistry>,
      inflight_downloads: InflightDownloads,
  }
-@@ -160,6 +164,8 @@ impl IpatoolCore {
+@@ -160,6 +165,8 @@ impl IpatoolCore {
          // An overridden data dir (tests, previews) keeps its account there, out of the Keychain.
          let credential_mode = if data_dir_override.is_some() {
              StoreMode::File
@@ -1887,7 +1980,7 @@ index 87ce3b2..48d1401 100644
          } else {
              StoreMode::from_env()?
          };
-@@ -198,6 +204,7 @@ impl IpatoolCore {
+@@ -198,6 +205,7 @@ impl IpatoolCore {
              account: RwLock::new(stored_account),
              pending_sap: Mutex::new(None),
              reauth_lock: tokio::sync::Mutex::new(()),
@@ -1895,7 +1988,7 @@ index 87ce3b2..48d1401 100644
              registry: Mutex::new(registry),
              inflight_downloads: Mutex::new(HashMap::new()),
          }))
-@@ -290,8 +297,14 @@ impl IpatoolCore {
+@@ -290,8 +298,14 @@ impl IpatoolCore {
              match auth_res {
                  Ok(mut account) => {
                      account.password = Some(password);
@@ -1912,7 +2005,7 @@ index 87ce3b2..48d1401 100644
                      let info = FfiAccountInfo::from(&account);
                      *self.account.write().unwrap() = Some(account);
                      Ok(info)
-@@ -319,17 +332,13 @@ impl IpatoolCore {
+@@ -319,17 +333,13 @@ impl IpatoolCore {
      /// Signs out of the current Apple ID, clearing Keychain credentials, session cookies,
      /// and any half-finished 2FA sign-in.
      pub fn logout(&self) -> Result<(), FfiError> {
@@ -1936,7 +2029,7 @@ index 87ce3b2..48d1401 100644
          *self.account.write().unwrap() = None;
          let fresh_client = build_apple_client(
              &self.machine,
-@@ -338,7 +347,8 @@ impl IpatoolCore {
+@@ -338,7 +348,8 @@ impl IpatoolCore {
              &self.data_dir,
          )?;
          *self.client.write().unwrap() = Arc::new(fresh_client);
@@ -1946,17 +2039,18 @@ index 87ce3b2..48d1401 100644
      }
  
      /// Searches the App Store catalog for `platform` (`iphone`, `ipad`, `appletv`, `macos`, `visionos`)
-@@ -369,7 +379,8 @@ impl IpatoolCore {
+@@ -369,7 +380,9 @@ impl IpatoolCore {
          .await
      }
  
 -    /// Looks up a single App Store app by bundle identifier for `platform`.
-+    /// Looks up one app in the public catalogue. An exact numeric miss can also
-+    /// be resolved in the signed-in account's own purchase history.
++    /// Looks up one app by bundle ID or exact numeric App Store ID.
++    /// A numeric iOS lookup can also use Apple's account-authorized redownload,
++    /// even if the public catalogue and purchase history do not supply a record.
      pub async fn lookup_app(
          self: Arc<Self>,
          bundle_id: String,
-@@ -384,6 +395,52 @@ impl IpatoolCore {
+@@ -384,6 +397,36 @@ impl IpatoolCore {
              let core_platform = Platform::from(platform);
              let cc = normalize_country(&country, self.account_country().as_deref());
              let client = self.client_arc();
@@ -1964,52 +2058,36 @@ index 87ce3b2..48d1401 100644
 +                && id > 0
 +                && trimmed.bytes().all(|c| c.is_ascii_digit())
 +            {
-+                let found = api::lookup::lookup_by_ids(&client, &[id], &cc, core_platform)
-+                    .await?
-+                    .into_iter()
-+                    .find(|app| app.id == id);
-+                if let Some(app) = found {
-+                    return Ok(Some(FfiApp::from_core(app, core_platform)));
-+                }
-+
-+                // Do not guess missing metadata or try URLs from another source.
-+                // Absence from the public catalogue is only a reason to check
-+                // Apple's authenticated acquisition history for this same ID.
-+                let mut account = self.require_account()?;
-+                let mut attempts = 0;
-+                let found = loop {
-+                    match api::purchases::find_purchased_app_by_id(
-+                        &client, &account, id, core_platform,
-+                    )
++                let catalogue = api::lookup::lookup_by_ids(&client, &[id], &cc, core_platform)
 +                    .await
-+                    {
-+                        Ok(found) => break found,
-+                        Err(err) if err.is_token_expired() && attempts + 1 < MAX_COMMERCE_RETRIES => {
-+                            attempts += 1;
-+                            account = self.refresh_session(&client, &account).await?;
-+                        }
-+                        Err(err) => return Err(FfiError::from(err)),
++                    .map(|apps| {
++                        apps.into_iter()
++                            .find(|app| app.id == id)
++                            .map(|app| FfiApp::from_core(app, core_platform))
++                    })
++                    .map_err(FfiError::from);
++                let is_ios = matches!(core_platform, Platform::IPhone | Platform::IPad);
++                let history = async {
++                    let lookup = self.lookup_owned_id(&client, id, core_platform);
++                    if is_ios {
++                        // Only the account's exact ID matters. Do not make a slow history
++                        // response prevent a direct authorized lookup.
++                        tokio::time::timeout(Duration::from_secs(8), lookup)
++                            .await
++                            .unwrap_or(Ok(None))
++                    } else {
++                        lookup.await
 +                    }
 +                };
-+                if !Arc::ptr_eq(&client, &self.client_arc())
-+                    || !self.account.read().unwrap().as_ref().is_some_and(|active| {
-+                        active.directory_services_id == account.directory_services_id
-+                    })
-+                {
-+                    return Err(FfiError::NotAuthenticated);
-+                }
-+                return Ok(found.map(|entry| {
-+                    let mut app = FfiApp::from_core(entry.to_app(), core_platform);
-+                    // Keep private history off disk and do not load remote artwork
-+                    // from a history record. The standard placeholder is sufficient.
-+                    app.is_in_purchase_history = true;
-+                    app
-+                }));
++                let direct = is_ios.then(|| async {
++                    self.lookup_authorized_ios_id(&client, id, core_platform).await
++                });
++                return resolve_numeric_lookup(catalogue, history, direct).await;
 +            }
              let app = api::lookup::lookup(&client, trimmed, &cc, core_platform).await?;
              Ok(app.map(|a| FfiApp::from_core(a, core_platform)))
          })
-@@ -402,7 +459,7 @@ impl IpatoolCore {
+@@ -402,7 +445,7 @@ impl IpatoolCore {
              let mut account = self.require_account()?;
              self.purchase_with_reauth(&client, app_id, core_platform, &mut account)
                  .await?;
@@ -2018,7 +2096,7 @@ index 87ce3b2..48d1401 100644
              Ok(())
          })
          .await
-@@ -452,7 +509,7 @@ impl IpatoolCore {
+@@ -452,7 +495,7 @@ impl IpatoolCore {
                  message: "Failed to list versions after retries".into(),
              })?;
  
@@ -2027,7 +2105,7 @@ index 87ce3b2..48d1401 100644
              let latest_id = output.latest_external_version_id.clone();
              let mut versions: Vec<FfiVersionEntry> = output
                  .versions
-@@ -625,7 +682,7 @@ impl IpatoolCore {
+@@ -625,7 +668,7 @@ impl IpatoolCore {
                      }));
                  }
              };
@@ -2036,7 +2114,7 @@ index 87ce3b2..48d1401 100644
  
              let core_pkg_format = item.resolved_package_format(core_platform)?;
              let ext = core_pkg_format.extension();
-@@ -965,6 +1022,29 @@ impl IpatoolCore {
+@@ -965,6 +1008,29 @@ impl IpatoolCore {
          Ok(ca.fingerprint_sha256().to_string())
      }
  
@@ -2066,7 +2144,7 @@ index 87ce3b2..48d1401 100644
      /// Returns total disk bytes occupied by what `clear_cache` purges: cached assets
      /// (`cache_dir`) and `.partial` files of downloads that are not running.
      pub fn cache_size_bytes(&self) -> u64 {
-@@ -981,6 +1061,9 @@ impl IpatoolCore {
+@@ -981,6 +1047,9 @@ impl IpatoolCore {
      /// are not running, returning the number of bytes freed while preserving credentials,
      /// ADI state, OTA Root CA, and completed downloads.
      pub fn clear_cache(&self) -> Result<u64, FfiError> {
@@ -2076,7 +2154,7 @@ index 87ce3b2..48d1401 100644
          let before = directory_size(&self.cache_dir);
          if self.cache_dir.exists() {
              std::fs::remove_dir_all(&self.cache_dir)?;
-@@ -1015,6 +1098,14 @@ impl IpatoolCore {
+@@ -1015,14 +1084,81 @@ impl IpatoolCore {
              .collect()
      }
  
@@ -2091,7 +2169,66 @@ index 87ce3b2..48d1401 100644
      fn client_arc(&self) -> Arc<AppleClient> {
          Arc::clone(&self.client.read().unwrap())
      }
-@@ -1023,6 +1114,7 @@ impl IpatoolCore {
+ 
++    fn verify_lookup_account(&self, client: &Arc<AppleClient>, dsid: &str) -> Result<(), FfiError> {
++        if Arc::ptr_eq(client, &self.client_arc())
++            && self.account.read().unwrap().as_ref().is_some_and(|active| {
++                active.directory_services_id == dsid
++            })
++        {
++            Ok(())
++        } else {
++            Err(FfiError::NotAuthenticated)
++        }
++    }
++
++    async fn lookup_owned_id(
++        &self, client: &Arc<AppleClient>, id: i64, platform: Platform,
++    ) -> Result<Option<FfiApp>, FfiError> {
++        let mut account = self.require_account()?;
++        let dsid = account.directory_services_id.clone();
++        self.verify_lookup_account(client, &dsid)?;
++        let found = api::purchases::find_purchased_app_by_id(client, &account, id, platform).await;
++        let found = match found {
++            Err(error) if error.is_token_expired() => {
++                self.verify_lookup_account(client, &dsid)?;
++                account = self.refresh_session(client, &account).await?;
++                self.verify_lookup_account(client, &dsid)?;
++                api::purchases::find_purchased_app_by_id(client, &account, id, platform).await?
++            }
++            result => result?,
++        };
++        self.verify_lookup_account(client, &dsid)?;
++        Ok(found.map(|entry| account_redownload_app(entry.to_app(), platform)))
++    }
++
++    async fn lookup_authorized_ios_id(
++        &self, client: &Arc<AppleClient>, id: i64, platform: Platform,
++    ) -> Result<FfiApp, FfiError> {
++        let mut account = self.require_account()?;
++        let dsid = account.directory_services_id.clone();
++        self.verify_lookup_account(client, &dsid)?;
++        // Existing iOS commerce path: Apple's account entitlement/availability
++        // checks are authoritative. No purchase call and no archive is loaded.
++        let result = api::download::get_download_info_for_platform(
++            client, id, &account, None, platform,
++        )
++        .await;
++        let item = match result {
++            Err(error) if error.is_token_expired() => {
++                self.verify_lookup_account(client, &dsid)?;
++                account = self.refresh_session(client, &account).await?;
++                self.verify_lookup_account(client, &dsid)?;
++                api::download::get_download_info_for_platform(client, id, &account, None, platform)
++                    .await?
++            }
++            result => result?,
++        };
++        self.verify_lookup_account(client, &dsid)?;
++        Ok(account_redownload_app(item.to_redownload_app(id)?, platform))
++    }
++
+     fn require_account(&self) -> Result<Account, FfiError> {
          if let Some(acc) = self.account.read().unwrap().clone() {
              return Ok(acc);
          }
@@ -2099,7 +2236,7 @@ index 87ce3b2..48d1401 100644
          if let Some(acc) = credential::load_account_in(&self.data_dir, self.credential_mode)? {
              *self.account.write().unwrap() = Some(acc.clone());
              return Ok(acc);
-@@ -1063,8 +1155,12 @@ impl IpatoolCore {
+@@ -1063,8 +1199,12 @@ impl IpatoolCore {
          if self.account.read().unwrap().is_none() {
              return Err(FfiError::NotAuthenticated);
          }
@@ -2114,7 +2251,7 @@ index 87ce3b2..48d1401 100644
          *self.account.write().unwrap() = Some(renewed.clone());
          Ok(renewed)
      }
-@@ -1108,7 +1204,7 @@ impl IpatoolCore {
+@@ -1108,7 +1248,7 @@ impl IpatoolCore {
                      platform,
                  )
                  .await?;
@@ -2123,7 +2260,43 @@ index 87ce3b2..48d1401 100644
                  Ok(item.url)
              },
              |c, acc| async move { self.refresh_session(&c, &acc).await },
-@@ -1160,7 +1256,8 @@ fn build_apple_client(
+@@ -1145,6 +1285,35 @@ impl IpatoolCore {
+     }
+ }
+ 
++fn account_redownload_app(app: ipatool_core::model::app::App, platform: Platform) -> FfiApp {
++    let mut entry = FfiApp::from_core(app, platform);
++    entry.is_account_redownload = true;
++    entry
++}
++
++async fn resolve_numeric_lookup<T, E, H, D>(
++    catalogue: Result<Option<T>, E>,
++    history: H,
++    direct: Option<D>,
++) -> Result<Option<T>, E>
++where
++    H: Future<Output = Result<Option<T>, E>>,
++    D: Future<Output = Result<T, E>>,
++{
++    if matches!(catalogue, Ok(Some(_))) {
++        return catalogue;
++    }
++    let history = history.await;
++    if matches!(history, Ok(Some(_))) {
++        return history;
++    }
++    if let Some(authorized_lookup) = direct {
++        // Do not turn a refusal to download into a fake search result.
++        return authorized_lookup.await.map(Some);
++    }
++    history.and(catalogue)
++}
++
+ fn map_ffi_reauth_error(err: FfiError) -> ClientError {
+     match err {
+         FfiError::NotAuthenticated => ClientError::Store(StoreError::SignInRequired),
+@@ -1160,7 +1329,8 @@ fn build_apple_client(
      cache_dir: &Path,
      data_dir: &Path,
  ) -> Result<AppleClient, FfiError> {
@@ -2133,7 +2306,7 @@ index 87ce3b2..48d1401 100644
          .map(|c| c.with_adi_state_dir(data_dir.join("adi")))?;
      Ok(client)
  }
-@@ -1236,6 +1333,30 @@ mod tests {
+@@ -1236,6 +1406,30 @@ mod tests {
          dir
      }
  
@@ -2164,8 +2337,46 @@ index 87ce3b2..48d1401 100644
      fn write_sample_ipa(path: &Path, supported_platform: Option<&str>) {
          let file = std::fs::File::create(path).unwrap();
          let mut zip = zip::ZipWriter::new(file);
+@@ -1529,6 +1723,37 @@ mod tests {
+         let _ = std::fs::remove_dir_all(&root);
+     }
+ 
++    #[tokio::test]
++    async fn exact_search_can_resolve_public_misses_via_authorized_redownload() {
++        let public_hit: Result<Option<i64>, &str> = resolve_numeric_lookup(
++            Ok(Some(100_i64)),
++            async { panic!("do not access history for a public catalogue hit") },
++            Some(async { panic!("do not check the account for a public catalogue hit") }),
++        ).await;
++        assert_eq!(public_hit, Ok(Some(100)));
++
++        let owned_hit = resolve_numeric_lookup(
++            Err("public catalogue failed"),
++            async { Ok(Some(100_i64)) },
++            Some(async { panic!("a known history hit does not need a direct metadata request") }),
++        ).await;
++        assert_eq!(owned_hit, Ok(Some(100)));
++
++        let direct_hit = resolve_numeric_lookup(
++            Err("public catalogue failed"),
++            async { Err("history endpoint unavailable") },
++            Some(async { Ok(100_i64) }),
++        ).await;
++        assert_eq!(direct_hit, Ok(Some(100)));
++
++        let denied = resolve_numeric_lookup(
++            Ok(None::<i64>),
++            async { Ok(None) },
++            Some(async { Err("Apple refused redownload for the current account") }),
++        ).await;
++        assert_eq!(denied, Err("Apple refused redownload for the current account"));
++    }
++
+     #[test]
+     fn an_overridden_data_dir_keeps_the_account_out_of_the_keychain() {
+         let root = temp_test_root("credentials");
 diff --git a/crates/ipatool-ffi/src/types.rs b/crates/ipatool-ffi/src/types.rs
-index 11d63f8..1958617 100644
+index 11d63f8..af07498 100644
 --- a/crates/ipatool-ffi/src/types.rs
 +++ b/crates/ipatool-ffi/src/types.rs
 @@ -4,10 +4,47 @@ use ipatool_core::model::app::App;
@@ -2220,7 +2431,7 @@ index 11d63f8..1958617 100644
      pub primary_genre: Option<String>,
      pub average_rating: Option<f64>,
      pub current_version_release_date: Option<String>,
-+    pub is_in_purchase_history: bool,
++    pub is_account_redownload: bool,
      pub platform: FfiPlatform,
  }
  
@@ -2228,12 +2439,12 @@ index 11d63f8..1958617 100644
              primary_genre: str_field(&["primaryGenreName"]),
              average_rating,
              current_version_release_date: str_field(&["currentVersionReleaseDate"]),
-+            is_in_purchase_history: false,
++            is_account_redownload: false,
              platform: FfiPlatform::from(platform),
          }
      }
 diff --git a/ios/Resources/en.lproj/Localizable.strings b/ios/Resources/en.lproj/Localizable.strings
-index af71b9a..71b9d0e 100644
+index af71b9a..a2064ea 100644
 --- a/ios/Resources/en.lproj/Localizable.strings
 +++ b/ios/Resources/en.lproj/Localizable.strings
 @@ -55,7 +55,7 @@
@@ -2267,27 +2478,28 @@ index af71b9a..71b9d0e 100644
  "account.about.section" = "About ipatool iOS";
  "account.about.version" = "Version";
  "account.about.engine" = "Execution Engine";
-@@ -80,7 +95,7 @@
+@@ -80,7 +95,8 @@
  
  /* Search Tab & Storefront Picker */
  "search.nav_title" = "App Store Search";
 -"search.prompt" = "App name or Bundle ID (com.example.app)";
-+"search.prompt" = "App name, numeric ID or Bundle ID";
++"search.prompt" = "App name, App Store link, numeric ID or Bundle ID";
++"search.id.redownload_denied" = "Apple did not authorize a download for this ID. Sign in with an account that previously acquired the app; some removed apps are no longer downloadable.";
  "search.loading_platform" = "Searching %@ (%@) App Store…";
  "search.platform_selector_accessibility" = "Target Platform";
  "search.failed_title" = "Search Failed";
-@@ -108,7 +123,9 @@
+@@ -108,7 +124,9 @@
  "detail.action.download_latest_version" = "Download Latest IPA (v%@)";
  "detail.action.download_latest_pkg" = "Download Latest PKG";
  "detail.action.download_latest_pkg_version" = "Download Latest PKG (v%@)";
 -"detail.action.claim_free_license" = "Claim Free App License Only";
 +"detail.action.claim_free_license" = "Add to Account (Free)";
-+"detail.purchase_history.notice" = "Previously acquired on this Apple Account. Apple decides whether it can still be downloaded.";
++"detail.purchase_history.notice" = "Available for an account-authorized redownload. Apple decides whether it can still be downloaded.";
 +"detail.action.open_paid_app_store" = "Buy in App Store";
  "detail.export_only_notice" = "%@ packages are saved locally for AirDrop or Files export to your %@ device.";
  "detail.versions.title" = "Version History & Downgrade";
  "detail.versions.load_button" = "Fetch Versions";
-@@ -145,7 +162,36 @@
+@@ -145,7 +163,36 @@
  "downloads.completed.section_packages" = "Ready Packages (%@)";
  "downloads.completed.empty_row" = "No downloaded packages yet";
  "downloads.empty.title" = "No Downloads Yet";
@@ -2326,7 +2538,7 @@ index af71b9a..71b9d0e 100644
  "downloads.row.install_disabled" = "Install Unavailable";
  "downloads.row.export" = "Export";
 diff --git a/ios/Resources/zh-Hans.lproj/Localizable.strings b/ios/Resources/zh-Hans.lproj/Localizable.strings
-index 7e080c4..a860b95 100644
+index 7e080c4..d9e6982 100644
 --- a/ios/Resources/zh-Hans.lproj/Localizable.strings
 +++ b/ios/Resources/zh-Hans.lproj/Localizable.strings
 @@ -55,7 +55,7 @@
@@ -2360,18 +2572,28 @@ index 7e080c4..a860b95 100644
  "account.about.section" = "关于 ipatool iOS";
  "account.about.version" = "版本";
  "account.about.engine" = "执行引擎";
-@@ -108,7 +123,9 @@
+@@ -80,7 +95,8 @@
+ 
+ /* Search Tab & Storefront Picker */
+ "search.nav_title" = "App Store 搜索";
+-"search.prompt" = "输入 App 名称或 Bundle ID (com.xxx)";
++"search.prompt" = "App 名称、App Store 链接、数字 ID 或 Bundle ID";
++"search.id.redownload_denied" = "Apple 未授权下载此 ID。请使用曾获取该 App 的账户登录；部分下架 App 已无法下载。";
+ "search.loading_platform" = "正在搜索 %@ 区 %@ App Store…";
+ "search.platform_selector_accessibility" = "目标平台";
+ "search.failed_title" = "搜索失败";
+@@ -108,7 +124,9 @@
  "detail.action.download_latest_version" = "一键下载最新版本 IPA (v%@)";
  "detail.action.download_latest_pkg" = "一键下载最新版本 PKG";
  "detail.action.download_latest_pkg_version" = "一键下载最新版本 PKG (v%@)";
 -"detail.action.claim_free_license" = "仅领取免费 App 许可";
 +"detail.action.claim_free_license" = "添加到账户（免费）";
-+"detail.purchase_history.notice" = "此应用已使用当前 Apple 账户获取。Apple 决定该应用是否仍可下载。";
++"detail.purchase_history.notice" = "通过当前 Apple 账户重新下载；是否仍可下载由 Apple 决定。";
 +"detail.action.open_paid_app_store" = "在 App Store 购买";
  "detail.export_only_notice" = "%@ 应用包下载后将保存在本机，可通过隔空投送（AirDrop）或「文件」导出到 %@ 设备使用。";
  "detail.versions.title" = "历史版本与降级";
  "detail.versions.load_button" = "查询历史版本";
-@@ -145,7 +162,36 @@
+@@ -145,7 +163,36 @@
  "downloads.completed.section_packages" = "已就绪安装包 (%@)";
  "downloads.completed.empty_row" = "暂无已下载的应用包";
  "downloads.empty.title" = "暂无下载任务";
@@ -2410,7 +2632,7 @@ index 7e080c4..a860b95 100644
  "downloads.row.install_disabled" = "不支持本机安装";
  "downloads.row.export" = "导出";
 diff --git a/ios/Sources/Models/AppStoreModel.swift b/ios/Sources/Models/AppStoreModel.swift
-index 40f4ec4..8970e2b 100644
+index 40f4ec4..a2cbd2f 100644
 --- a/ios/Sources/Models/AppStoreModel.swift
 +++ b/ios/Sources/Models/AppStoreModel.swift
 @@ -7,6 +7,11 @@ enum RootTab: Hashable {
@@ -2521,7 +2743,7 @@ index 40f4ec4..8970e2b 100644
              artworkUrl: app.artworkUrl,
              platform: platform,
 -            autoPurchase: app.price <= 0,
-+            autoPurchase: !app.isInPurchaseHistory && app.price <= 0,
++            autoPurchase: !app.isAccountRedownload && app.price <= 0,
              cancelToken: token,
              stageText: L10n.tr("download.stage.initializing"),
              receivedBytes: 0,
@@ -2823,7 +3045,7 @@ index 45004d1..232dbf4 100644
          isFirstTimeCacheDownload = (store.cacheBytes == 0)
          isSigningIn = true
 diff --git a/ios/Sources/Views/AppDetailView.swift b/ios/Sources/Views/AppDetailView.swift
-index f4b322b..c4e6e01 100644
+index f4b322b..030132d 100644
 --- a/ios/Sources/Views/AppDetailView.swift
 +++ b/ios/Sources/Views/AppDetailView.swift
 @@ -154,9 +154,24 @@ struct AppDetailView: View {
@@ -2843,14 +3065,14 @@ index f4b322b..c4e6e01 100644
 +                .buttonStyle(.bordered)
 +            }
 +
-+            if app.isInPurchaseHistory {
++            if app.isAccountRedownload {
 +                Label(L10n.tr("detail.purchase_history.notice"), systemImage: "checkmark.seal")
 +                    .font(.footnote)
 +                    .foregroundColor(.secondary)
 +            }
 +
 +            // Entries from purchase history may be re-downloaded, not newly acquired.
-+            if !app.isInPurchaseHistory && app.price <= 0 {
++            if !app.isAccountRedownload && app.price <= 0 {
                  Button {
                      claimFreeLicense()
                  } label: {
@@ -2859,7 +3081,7 @@ index f4b322b..c4e6e01 100644
                      appId: app.id,
                      platform: app.platform,
 -                    autoPurchase: app.price <= 0
-+                    autoPurchase: !app.isInPurchaseHistory && app.price <= 0
++                    autoPurchase: !app.isAccountRedownload && app.price <= 0
                  )
                  versionList = out
                  isLoadingVersions = false
@@ -3005,7 +3227,7 @@ index fd57df1..9021295 100644
          .padding(.vertical, 4)
      }
 diff --git a/ios/Sources/Views/SearchTabView.swift b/ios/Sources/Views/SearchTabView.swift
-index 012b07c..e190d4f 100644
+index 012b07c..6f447d3 100644
 --- a/ios/Sources/Views/SearchTabView.swift
 +++ b/ios/Sources/Views/SearchTabView.swift
 @@ -103,6 +103,11 @@ struct SearchTabView: View {
@@ -3015,24 +3237,54 @@ index 012b07c..e190d4f 100644
 +        .onChange(of: store.account?.directoryServicesId) { _ in
 +            searchTask?.cancel()
 +            isSearching = false
-+            results.removeAll { $0.isInPurchaseHistory }
++            results.removeAll { $0.isAccountRedownload }
 +        }
      }
  
      private var platformSelectorBar: some View {
-@@ -186,7 +191,10 @@ struct SearchTabView: View {
+@@ -170,6 +175,28 @@ struct SearchTabView: View {
+         .frame(maxWidth: .infinity, maxHeight: .infinity)
+     }
+ 
++    private func exactStoreID(_ query: String) -> String? {
++        func digits(_ value: String) -> String? {
++            guard !value.isEmpty,
++                  value.utf8.allSatisfy({ (48...57).contains($0) }),
++                  let id = Int64(value), id > 0 else { return nil }
++            return String(id)
++        }
++
++        if let id = digits(query) { return id }
++        if query.lowercased().hasPrefix("id"), let id = digits(String(query.dropFirst(2))) {
++            return id
++        }
++        guard let components = URLComponents(string: query),
++              components.scheme?.lowercased() == "https",
++              let host = components.host?.lowercased(),
++              ["apps.apple.com", "itunes.apple.com"].contains(host),
++              components.user == nil, components.password == nil, components.port == nil,
++              let component = components.path.split(separator: "/").last,
++              component.hasPrefix("id") else { return nil }
++        return digits(String(component.dropFirst(2)))
++    }
++
+     private func performSearch() {
+         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+         guard !trimmed.isEmpty, let core = store.core else { return }
+@@ -186,9 +213,10 @@ struct SearchTabView: View {
              var failure: Error?
              do {
                  let looksLikeBundleId = trimmed.contains(".") && !trimmed.contains(" ")
 -                if looksLikeBundleId,
-+                let exactNumericId = !trimmed.isEmpty &&
-+                    trimmed.utf8.allSatisfy { (48...57).contains($0) } &&
-+                    (Int64(trimmed) ?? 0) > 0
-+                if looksLikeBundleId || exactNumericId,
++                let exactNumericId = exactStoreID(trimmed)
++                if looksLikeBundleId || exactNumericId != nil,
                     let exact = try await core.lookupApp(
-                        bundleId: trimmed,
+-                       bundleId: trimmed,
++                       bundleId: exactNumericId ?? trimmed,
                         country: country,
-@@ -196,12 +204,17 @@ struct SearchTabView: View {
+                        platform: platform
+                    )
+@@ -196,12 +224,17 @@ struct SearchTabView: View {
                      items.append(exact)
                  }
  
@@ -3043,7 +3295,7 @@ index 012b07c..e190d4f 100644
 -                    limit: 35
 -                )
 +                let searched: [FfiApp]
-+                if exactNumericId {
++                if exactNumericId != nil {
 +                    searched = []
 +                } else {
 +                    searched = try await core.searchApps(
@@ -3056,6 +3308,21 @@ index 012b07c..e190d4f 100644
                  for app in searched where !items.contains(where: { $0.id == app.id }) {
                      items.append(app)
                  }
+@@ -215,7 +248,13 @@ struct SearchTabView: View {
+             // Results for a platform or storefront the user has switched away from are stale.
+             guard platform == store.selectedPlatform, country == store.selectedCountry else { return }
+             if let failure {
+-                errorMessage = Formatters.friendlyError(failure)
++                if exactStoreID(trimmed) != nil,
++                   let ffi = failure as? FfiError,
++                   case .LicenseRequired = ffi {
++                    errorMessage = L10n.tr("search.id.redownload_denied")
++                } else {
++                    errorMessage = Formatters.friendlyError(failure)
++                }
+             } else {
+                 results = items
+             }
 diff --git a/ios/Sources/Views/SignedIPAHandoffView.swift b/ios/Sources/Views/SignedIPAHandoffView.swift
 new file mode 100644
 index 0000000..1c8228f
